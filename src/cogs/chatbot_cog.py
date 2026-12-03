@@ -1,6 +1,7 @@
 """@멘션 챗봇 (Claude Haiku 5.5, 대화 저장 없음).
 
-필요한 환경 변수(.env): ANTHROPIC_API_KEY, DATABASE_URL, SOURCE_GUILD_ID
+필요한 환경 변수(.env): ANTHROPIC_API_KEY, SOURCE_GUILD_ID
+DB 접속은 기존 src/db.py(psycopg3 풀 헬퍼)의 fetchall / execute 를 사용한다.
 """
 
 import asyncio
@@ -11,11 +12,12 @@ import traceback
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
-import asyncpg
 import discord
 from anthropic import AsyncAnthropic
 from discord import app_commands
 from discord.ext import commands, tasks
+
+from src import db
 
 # ───────────── 설정 (필요하면 고치세요) ─────────────
 
@@ -114,7 +116,6 @@ class ChatbotCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.client = AsyncAnthropic()
-        self.pool: asyncpg.Pool | None = None
         self.guild_id = int(os.getenv("SOURCE_GUILD_ID") or 0)
         self.busy: set[int] = set()  # 답변 처리 중인 사용자
         self.config_loaded = False
@@ -143,26 +144,29 @@ class ChatbotCog(commands.Cog):
 
     async def cog_unload(self):
         self.daily_reset.cancel()
-        if self.pool:
-            await self.pool.close()
 
     async def ensure_ready(self):
         async with self._init_lock:
-            if self.pool is None:
-                self.pool = await asyncpg.create_pool(os.getenv("DATABASE_URL"), min_size=1, max_size=5)
             if not self.config_loaded:
+                # 봇이 실제로 어느 DB를 보는지 확인용 (usage_table이 None이면 그 DB에 테이블이 없음)
+                info = await db.fetchone(
+                    "SELECT current_database() AS db, inet_server_addr()::text AS host, "
+                    "inet_server_port() AS port, to_regclass('chatbot_usage')::text AS usage_table"
+                )
+                print(f"[챗봇 DB확인] {info}")
                 await self.load_budget_config()
 
     # ───────────── DB ─────────────
 
     async def load_budget_config(self):
-        row = await self.pool.fetchrow(
+        rows = await db.fetchall(
             "SELECT int1, int2, int3, int4, bigint1, bigint2, bigint3, bigint4 "
-            "FROM configuration WHERE config_name = $1",
-            "chatbot_budget",
+            "FROM configuration WHERE config_name = %s",
+            ("chatbot_budget",),
         )
-        if row is None:
+        if not rows:
             raise RuntimeError("configuration 테이블에 chatbot_budget 행이 없습니다.")
+        row = rows[0]
         self.budget_i1 = row["int1"] or 0
         self.budget_i2 = row["int2"] or 0
         self.budget_i3 = row["int3"] or 0
@@ -195,27 +199,26 @@ class ChatbotCog(commands.Cog):
             # 해당 역할이 하나도 없는 사용자. 이용을 막으려면 return 0
             return 0
 
-    async def get_or_create_user(self, member: discord.Member) -> asyncpg.Record:
+    async def get_or_create_user(self, member: discord.Member) -> dict:
         # user_id에 UNIQUE 제약이 없어도 동작하도록 WHERE NOT EXISTS 사용
-        await self.pool.execute(
+        await db.execute(
             "INSERT INTO chatbot_usage (user_id, budget, total_usage, blocked) "
-            "SELECT $1::bigint, $2::bigint, 0, FALSE "
-            "WHERE NOT EXISTS (SELECT 1 FROM chatbot_usage WHERE user_id = $1::bigint)",
-            member.id,
-            self.budget_for(member),
+            "SELECT %s::bigint, %s::bigint, 0, FALSE "
+            "WHERE NOT EXISTS (SELECT 1 FROM chatbot_usage WHERE user_id = %s::bigint)",
+            (member.id, self.budget_for(member), member.id),
         )
-        return await self.pool.fetchrow(
-            "SELECT budget, blocked FROM chatbot_usage WHERE user_id = $1::bigint", member.id
+        rows = await db.fetchall(
+            "SELECT budget, blocked FROM chatbot_usage WHERE user_id = %s::bigint", (member.id,)
         )
+        return rows[0]
 
     async def record_usage(self, user_id: int, used: int):
-        await self.pool.execute(
+        await db.execute(
             "UPDATE chatbot_usage "
-            "SET budget = COALESCE(budget, 0) - $2::bigint, "
-            "    total_usage = COALESCE(total_usage, 0) + $2::bigint "
-            "WHERE user_id = $1::bigint",
-            user_id,
-            used,
+            "SET budget = COALESCE(budget, 0) - %s::bigint, "
+            "    total_usage = COALESCE(total_usage, 0) + %s::bigint "
+            "WHERE user_id = %s::bigint",
+            (used, used, user_id),
         )
 
     # ───────────── 매일 06:00 (KST) ─────────────
@@ -242,7 +245,7 @@ class ChatbotCog(commands.Cog):
             print("⚠️ SOURCE_GUILD_ID 서버를 찾을 수 없어 예산을 초기화하지 못했습니다.")
             return
 
-        rows = await self.pool.fetch("SELECT user_id FROM chatbot_usage")
+        rows = await db.fetchall("SELECT user_id FROM chatbot_usage")
         updates = []
         for row in rows:
             user_id = int(row["user_id"])
@@ -257,9 +260,11 @@ class ChatbotCog(commands.Cog):
                     continue
             updates.append((user_id, self.budget_for(member)))
 
-        await self.pool.executemany(
-            "UPDATE chatbot_usage SET budget = $2::bigint WHERE user_id = $1::bigint", updates
-        )
+        for user_id, budget in updates:
+            await db.execute(
+                "UPDATE chatbot_usage SET budget = %s::bigint WHERE user_id = %s::bigint",
+                (budget, user_id),
+            )
         print(f"✅ 챗봇 예산 초기화: {len(updates)}명")
 
     # ───────────── Claude 호출 ─────────────
@@ -426,8 +431,8 @@ class ChatbotCog(commands.Cog):
         try:
             await self.ensure_ready()
             await self.get_or_create_user(member)  # 기록이 없으면 먼저 등록
-            await self.pool.execute(
-                "UPDATE chatbot_usage SET blocked = $2 WHERE user_id = $1::bigint", member.id, blocked
+            await db.execute(
+                "UPDATE chatbot_usage SET blocked = %s WHERE user_id = %s::bigint", (blocked, member.id)
             )
         except Exception:
             traceback.print_exc()
