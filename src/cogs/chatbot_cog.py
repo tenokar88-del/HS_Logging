@@ -10,7 +10,6 @@ import re
 import secrets
 import traceback
 from datetime import datetime, time, timedelta, timezone
-from pathlib import Path
 
 import discord
 from anthropic import AsyncAnthropic
@@ -34,17 +33,11 @@ ENABLE_WEB_SEARCH = False   # True면 웹 검색 사용 (검색 1번에 $0.01 �
 MAX_SEARCHES = 2            # 검색을 켰을 때 질문 1건당 검색 횟수
 MAX_API_ROUNDS = 5          # 질문 1건당 API 호출 횟수 (무한 반복 방지)
 
-# 안내문 파일: 프로젝트 최상위 폴더(bot.py 옆)의 chatbot_guide.md
-GUIDE_PATH = Path(__file__).resolve().parents[2] / "chatbot_guide.md"
+# 지시문과 안내문: configuration 테이블 chatbot_budget 행의 text1, text2
+# text1(지시문)을 읽지 못하면 챗봇은 동작하지 않는다. text2(안내문)는 비어 있어도 된다.
 
 KST = timezone(timedelta(hours=9))
-RESET_TIME = time(hour=6, minute=0, tzinfo=KST)
-
-INSTRUCTIONS = """마치 친구랑 이야기하듯이 말에 대답만 해줘.
-- 한국어로 간결하게, 단답형 또는 한 문장 정도로만 대답해. 길어도 두 문장.
-- 이전 대화는 기억 못함. 질문 하나에 답 하나만 해. 되묻기보다 합리적으로 가정해서 답해.
-- 숫자 뽑기, 주사위, 여러 항목 중 고르기, 순서 섞기처럼 무작위가 필요하면 반드시 random_number 또는 random_choice 도구를 쓰고, 도구 결과를 바꾸지 말고 그대로 알려줘.
-- 모르는 것은 지어내지 말고 모른다고 할 것."""
+RESET_TIME = time(hour=7, minute=0, tzinfo=KST)
 
 TOOLS = [
     {
@@ -74,15 +67,12 @@ TOOLS = [
 ]
 
 if ENABLE_WEB_SEARCH:
-    INSTRUCTIONS += "\n- 최신 정보(뉴스, 환율, 날씨 등)가 필요할 때만 web_search를 써."
     TOOLS.append({
         "type": "web_search_20250305",
         "name": "web_search",
         "max_uses": MAX_SEARCHES,
         "user_location": {"type": "approximate", "country": "KR", "timezone": "Asia/Seoul"},
     })
-else:
-    INSTRUCTIONS += "\n- 웹 검색은 할 수 없어. 실시간 정보(뉴스, 환율, 날씨 등)를 물으면 확인할 수 없다고 답하고 지어내지 마."
 
 
 def run_tool(name: str, args: dict) -> str:
@@ -269,26 +259,34 @@ class ChatbotCog(commands.Cog):
 
     # ───────────── Claude 호출 ─────────────
 
-    def build_system(self) -> list[dict]:
-        # 안내문은 질문마다 새로 읽으므로, 파일을 고치면 재시작 없이 반영된다.
-        try:
-            guide = GUIDE_PATH.read_text(encoding="utf-8-sig").strip()
-        except FileNotFoundError:
-            guide = ""
+    async def build_system(self) -> list[dict] | None:
+        """DB의 지시문으로 system을 만든다. 지시문이 없으면 None."""
+        # 질문마다 DB에서 읽으므로, DB를 고치면 재시작 없이 반영된다.
+        rows = await db.fetchall(
+            "SELECT text1, text2 FROM configuration WHERE config_name = %s", ("chatbot_budget",)
+        )
+        row = rows[0] if rows else {}
+        instructions = (row.get("text1") or "").strip()
+        if not instructions:
+            return None
+        guide = (row.get("text2") or "").strip()
+
+        if not ENABLE_WEB_SEARCH:
+            instructions += "\n- 웹 검색은 할 수 없어. 실시간 정보를 물으면 확인할 수 없다고 답하고 지어내지 마."
+
         today = datetime.now(KST).strftime("%Y-%m-%d")
         return [
             {
                 "type": "text",
-                "text": f"{INSTRUCTIONS}\n\n<안내문>\n{guide or '(등록된 안내문 없음)'}\n</안내문>",
+                "text": f"{instructions}\n\n<안내문>\n{guide or '(등록된 안내문 없음)'}\n</안내문>",
                 "cache_control": {"type": "ephemeral"},
             },
             # 날짜처럼 바뀌는 값은 캐시 지점 뒤에 둔다.
             {"type": "text", "text": f"오늘 날짜(한국): {today}"},
         ]
 
-    async def ask_claude(self, question: str, usage: dict) -> str:
+    async def ask_claude(self, question: str, system: list[dict], usage: dict) -> str:
         """답변을 돌려준다. 중간에 오류가 나도 그때까지의 사용량은 usage에 남는다."""
-        system = self.build_system()
         messages = [{"role": "user", "content": question}]
         text, sources = "", {}
 
@@ -399,6 +397,17 @@ class ChatbotCog(commands.Cog):
             self.busy.discard(user_id)
 
     async def handle_question(self, message: discord.Message, question: str):
+        # 지시문을 가장 먼저 읽는다. 실패하면 API를 호출하지 않는다.
+        try:
+            system = await self.build_system()
+        except Exception:
+            traceback.print_exc()
+            system = None
+        if system is None:
+            print("⚠️ 챗봇: configuration의 chatbot_budget.text1을 읽지 못했습니다.")
+            await self.reply(message, "필요한 데이터를 읽지 못해 지금은 챗봇을 이용할 수 없어요. 관리자에게 문의해 주세요.")
+            return
+
         await self.ensure_ready()
         row = await self.get_or_create_user(message.author)
 
@@ -406,13 +415,13 @@ class ChatbotCog(commands.Cog):
             await self.reply(message, "챗봇 이용이 차단된 상태예요. 관리자에게 문의해 주세요.")
             return
         if (row["budget"] or 0) <= 0:
-            await self.reply(message, "오늘 사용할 수 있는 양을 모두 썼어요. 아침 6시 이후에 다시 이용해 주세요.")
+            await self.reply(message, "오늘 사용할 수 있는 양을 모두 썼어요. 아침 7시 이후에 다시 이용해 주세요.")
             return
 
         usage = {"input": 0, "output": 0, "searches": 0}
         try:
             async with message.channel.typing():
-                answer = await self.ask_claude(question, usage)
+                answer = await self.ask_claude(question, system, usage)
         finally:
             used = usage["input"] + usage["output"]
             if used:
