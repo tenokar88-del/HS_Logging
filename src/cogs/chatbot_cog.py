@@ -433,6 +433,45 @@ class ChatbotCog(commands.Cog):
 
         await self.reply(message, answer)
 
+    # ───────────── 사용량 확인 ─────────────
+
+    @app_commands.command(name="사용량체크", description="챗봇 사용량이 얼마나 남았는지 확인합니다.")
+    @app_commands.rename(user="유저")
+    @app_commands.describe(user="확인할 사용자")
+    @app_commands.guild_only()
+    async def check_usage(self, interaction: discord.Interaction, user: discord.Member):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await self.ensure_ready()
+            rows = await db.fetchall(
+                "SELECT budget, blocked FROM chatbot_usage WHERE user_id = %s::bigint", (user.id,)
+            )
+        except Exception:
+            traceback.print_exc()
+            await interaction.followup.send("사용량을 읽지 못했어요. 잠시 후 다시 시도해 주세요.", ephemeral=True)
+            return
+
+        full = self.budget_for(user)  # 역할 기준 하루 예산
+        # 아직 챗봇을 쓴 적이 없으면 역할 예산 전부가 남은 것으로 본다. (조회만 하고 등록하지 않음)
+        left = (rows[0]["budget"] or 0) if rows else full
+
+        if rows and rows[0]["blocked"]:
+            text = f"{user.mention} 님은 챗봇 이용이 차단된 상태예요."
+        elif full <= 0 and left <= 0:
+            text = f"{user.mention} 님은 챗봇을 사용할 수 있는 예산이 없어요."
+        elif left <= 0:
+            text = f"{user.mention} 님은 오늘 사용량을 다 썼어요. 아침 6시 이후에 다시 이용할 수 있어요."
+        elif full <= 0:
+            text = f"{user.mention} 님은 사용량이 남아 있지만, 현재 역할의 기준 예산이 없어 비율을 계산할 수 없어요."
+        else:
+            # 역할이 바뀌어 기준보다 많이 남은 경우에도 100%로 표시. 조금이라도 남았으면 0.0%로 보이지 않게 함
+            percent = min(100.0, max(0.1, left / full * 100))
+            text = f"{user.mention} 님의 남은 사용량: **{percent:.1f}%**"
+
+        await interaction.followup.send(
+            text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+
     # ───────────── 관리자 명령어 ─────────────
 
     async def set_blocked(self, interaction: discord.Interaction, member: discord.Member, blocked: bool):
