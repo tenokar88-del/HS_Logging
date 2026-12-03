@@ -1,0 +1,459 @@
+"""@멘션 챗봇 (Claude Haiku 5.5, 대화 저장 없음).
+
+필요한 환경 변수(.env): ANTHROPIC_API_KEY, DATABASE_URL, SOURCE_GUILD_ID
+"""
+
+import asyncio
+import os
+import re
+import secrets
+import traceback
+from datetime import datetime, time, timedelta, timezone
+from pathlib import Path
+
+import asyncpg
+import discord
+from anthropic import AsyncAnthropic
+from discord import app_commands
+from discord.ext import commands, tasks
+
+# ───────────── 설정 (필요하면 고치세요) ─────────────
+
+# 역할 ID (디스코드 개발자 모드 → 역할 우클릭 → ID 복사). 0은 "미설정"
+# budget_i4
+# budget_i3
+# budget_i2
+# budget_i1
+
+MODEL = "claude-haiku-5-5"
+MAX_TOKENS = 1000           # API 호출 1번의 최대 출력 토큰
+MAX_QUESTION_LENGTH = 100   # 멘션을 제외한 질문 글자 수
+ENABLE_WEB_SEARCH = False   # True면 웹 검색 사용 (검색 1번에 $0.01 추가, budget에 반영 안 됨)
+MAX_SEARCHES = 2            # 검색을 켰을 때 질문 1건당 검색 횟수
+MAX_API_ROUNDS = 5          # 질문 1건당 API 호출 횟수 (무한 반복 방지)
+
+# 안내문 파일: 프로젝트 최상위 폴더(bot.py 옆)의 chatbot_guide.md
+GUIDE_PATH = Path(__file__).resolve().parents[2] / "chatbot_guide.md"
+
+KST = timezone(timedelta(hours=9))
+RESET_TIME = time(hour=6, minute=0, tzinfo=KST)
+
+INSTRUCTIONS = """너는 디스코드 서버의 도우미 챗봇이야.
+- 한국어로 간결하게, 1000자 이내로 답해.
+- 이전 대화는 기억하지 못하고 질문 하나에 답 하나만 해. 되묻기보다 합리적으로 가정해서 답해.
+- 숫자 뽑기, 주사위, 여러 항목 중 고르기, 순서 섞기처럼 무작위가 필요하면 반드시 random_number 또는 random_choice 도구를 쓰고, 도구 결과를 바꾸지 말고 그대로 알려줘.
+- 서버 이용 방법은 아래 <안내문>을 근거로 답해. 안내문에 없는 서버 규칙은 지어내지 말고 관리자에게 문의하라고 안내해."""
+
+TOOLS = [
+    {
+        "name": "random_number",
+        "description": "min 이상 max 이하의 무작위 정수 하나를 뽑는다. 숫자 뽑기, 주사위에 사용한다.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"min": {"type": "integer"}, "max": {"type": "integer"}},
+            "required": ["min", "max"],
+        },
+    },
+    {
+        "name": "random_choice",
+        "description": (
+            "주어진 항목 중에서 무작위로 count개를 중복 없이 고른다. "
+            "'A, B, C 중에 골라줘', 추첨, 순서 섞기(count=항목 수)에 사용한다."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "options": {"type": "array", "items": {"type": "string"}},
+                "count": {"type": "integer", "description": "고를 개수 (기본 1)"},
+            },
+            "required": ["options"],
+        },
+    },
+]
+
+if ENABLE_WEB_SEARCH:
+    INSTRUCTIONS += "\n- 최신 정보(뉴스, 환율, 날씨 등)가 필요할 때만 web_search를 써."
+    TOOLS.append({
+        "type": "web_search_20250305",
+        "name": "web_search",
+        "max_uses": MAX_SEARCHES,
+        "user_location": {"type": "approximate", "country": "KR", "timezone": "Asia/Seoul"},
+    })
+else:
+    INSTRUCTIONS += "\n- 웹 검색은 할 수 없어. 실시간 정보(뉴스, 환율, 날씨 등)를 물으면 확인할 수 없다고 답하고 지어내지 마."
+
+
+def run_tool(name: str, args: dict) -> str:
+    """Claude가 요청한 랜덤 함수를 실제로 실행한다."""
+    if name == "random_number":
+        low, high = sorted((int(args["min"]), int(args["max"])))
+        return str(low + secrets.randbelow(high - low + 1))
+    if name == "random_choice":
+        options = args["options"]
+        if not isinstance(options, list) or not options:
+            raise ValueError("options는 비어 있지 않은 목록이어야 합니다.")
+        count = max(1, min(int(args.get("count", 1)), len(options)))
+        return ", ".join(str(x) for x in secrets.SystemRandom().sample(options, count))
+    raise ValueError(f"알 수 없는 도구: {name}")
+
+
+def split_message(text: str, limit: int = 2000) -> list[str]:
+    """디스코드 글자 수 제한에 맞춰 나눈다."""
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut <= 0:
+            cut = limit
+        chunks.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    chunks.append(text)
+    return [c for c in chunks if c.strip()]
+
+
+class ChatbotCog(commands.Cog):
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        self.client = AsyncAnthropic()
+        self.pool: asyncpg.Pool | None = None
+        self.guild_id = int(os.getenv("SOURCE_GUILD_ID") or 0)
+        self.busy: set[int] = set()  # 답변 처리 중인 사용자
+        self.config_loaded = False
+        self._init_lock = asyncio.Lock()
+
+        # configuration 테이블의 chatbot_budget 값
+        self.budget_i1: int = 0
+        self.budget_i2: int = 0
+        self.budget_i3: int = 0
+        self.budget_i4: int = 0
+        self.budget_bi1: int = 0  # bigint
+        self.budget_bi2: int = 0  # bigint
+        self.budget_bi3: int = 0  # bigint
+        self.budget_bi4: int = 0  # bigint
+
+    # ───────────── 시작 / 종료 ─────────────
+
+    async def cog_load(self):
+        # DB에 문제가 있어도 봇의 다른 기능은 켜지도록 예외를 여기서 처리한다.
+        try:
+            await self.ensure_ready()
+        except Exception:
+            print("⚠️ 챗봇 DB 초기화 실패 (다음 호출 때 다시 시도)")
+            traceback.print_exc()
+        self.daily_reset.start()
+
+    async def cog_unload(self):
+        self.daily_reset.cancel()
+        if self.pool:
+            await self.pool.close()
+
+    async def ensure_ready(self):
+        async with self._init_lock:
+            if self.pool is None:
+                self.pool = await asyncpg.create_pool(os.getenv("DATABASE_URL"), min_size=1, max_size=5)
+            if not self.config_loaded:
+                await self.load_budget_config()
+
+    # ───────────── DB ─────────────
+
+    async def load_budget_config(self):
+        row = await self.pool.fetchrow(
+            "SELECT int1, int2, int3, int4, bigint1, bigint2, bigint3, bigint4 "
+            "FROM configuration WHERE config_name = $1",
+            "chatbot_budget",
+        )
+        if row is None:
+            raise RuntimeError("configuration 테이블에 chatbot_budget 행이 없습니다.")
+        self.budget_i1 = row["int1"] or 0
+        self.budget_i2 = row["int2"] or 0
+        self.budget_i3 = row["int3"] or 0
+        self.budget_i4 = row["int4"] or 0
+        self.budget_bi1 = row["bigint1"] or 0
+        self.budget_bi2 = row["bigint2"] or 0
+        self.budget_bi3 = row["bigint3"] or 0
+        self.budget_bi4 = row["bigint4"] or 0
+        self.config_loaded = True
+        print(
+            f"✅ 챗봇 예산 설정 로드: i1={self.budget_i1}, i2={self.budget_i2}, "
+            f"i3={self.budget_i3}, i4={self.budget_i4}"
+        )
+
+    def budget_for(self, member: discord.Member) -> int:
+        """역할에 따른 하루 토큰 예산. 조건을 원하는 대로 고치세요. (위에서부터 적용)"""
+        role_ids = {role.id for role in member.roles}
+
+        if member.id == 601348287953633312:        # 특정 사용자
+            return 100000000
+        elif 1507995672987828306 in role_ids: #관리자
+            return self.budget_i3
+        elif 1543525517917950004 in role_ids: #부관리자
+            return self.budget_i3
+        elif 1575420473016193095 in role_ids: #Elite Player
+            return self.budget_i2
+        elif 1507981641656565851 in role_ids: #Player
+            return self.budget_i1
+        else:
+            # 해당 역할이 하나도 없는 사용자. 이용을 막으려면 return 0
+            return 0
+
+    async def get_or_create_user(self, member: discord.Member) -> asyncpg.Record:
+        # user_id에 UNIQUE 제약이 없어도 동작하도록 WHERE NOT EXISTS 사용
+        await self.pool.execute(
+            "INSERT INTO chatbot_usage (user_id, budget, total_usage, blocked) "
+            "SELECT $1::bigint, $2::bigint, 0, FALSE "
+            "WHERE NOT EXISTS (SELECT 1 FROM chatbot_usage WHERE user_id = $1::bigint)",
+            member.id,
+            self.budget_for(member),
+        )
+        return await self.pool.fetchrow(
+            "SELECT budget, blocked FROM chatbot_usage WHERE user_id = $1::bigint", member.id
+        )
+
+    async def record_usage(self, user_id: int, used: int):
+        await self.pool.execute(
+            "UPDATE chatbot_usage "
+            "SET budget = COALESCE(budget, 0) - $2::bigint, "
+            "    total_usage = COALESCE(total_usage, 0) + $2::bigint "
+            "WHERE user_id = $1::bigint",
+            user_id,
+            used,
+        )
+
+    # ───────────── 매일 06:00 (KST) ─────────────
+
+    @tasks.loop(time=RESET_TIME)
+    async def daily_reset(self):
+        # 예외가 밖으로 나가면 반복 작업이 멈추므로 여기서 모두 처리한다.
+        try:
+            await self.reset_budgets()
+        except Exception:
+            print("⚠️ 챗봇 예산 초기화 실패")
+            traceback.print_exc()
+
+    @daily_reset.before_loop
+    async def before_daily_reset(self):
+        await self.bot.wait_until_ready()
+
+    async def reset_budgets(self):
+        await self.ensure_ready()
+        await self.load_budget_config()
+
+        guild = self.bot.get_guild(self.guild_id)
+        if guild is None:
+            print("⚠️ SOURCE_GUILD_ID 서버를 찾을 수 없어 예산을 초기화하지 못했습니다.")
+            return
+
+        rows = await self.pool.fetch("SELECT user_id FROM chatbot_usage")
+        updates = []
+        for row in rows:
+            user_id = int(row["user_id"])
+            member = guild.get_member(user_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(user_id)
+                except discord.NotFound:
+                    continue  # 서버를 나간 사용자는 그대로 둔다
+                except discord.HTTPException:
+                    traceback.print_exc()
+                    continue
+            updates.append((user_id, self.budget_for(member)))
+
+        await self.pool.executemany(
+            "UPDATE chatbot_usage SET budget = $2::bigint WHERE user_id = $1::bigint", updates
+        )
+        print(f"✅ 챗봇 예산 초기화: {len(updates)}명")
+
+    # ───────────── Claude 호출 ─────────────
+
+    def build_system(self) -> list[dict]:
+        # 안내문은 질문마다 새로 읽으므로, 파일을 고치면 재시작 없이 반영된다.
+        try:
+            guide = GUIDE_PATH.read_text(encoding="utf-8-sig").strip()
+        except FileNotFoundError:
+            guide = ""
+        today = datetime.now(KST).strftime("%Y-%m-%d")
+        return [
+            {
+                "type": "text",
+                "text": f"{INSTRUCTIONS}\n\n<안내문>\n{guide or '(등록된 안내문 없음)'}\n</안내문>",
+                "cache_control": {"type": "ephemeral"},
+            },
+            # 날짜처럼 바뀌는 값은 캐시 지점 뒤에 둔다.
+            {"type": "text", "text": f"오늘 날짜(한국): {today}"},
+        ]
+
+    async def ask_claude(self, question: str, usage: dict) -> str:
+        """답변을 돌려준다. 중간에 오류가 나도 그때까지의 사용량은 usage에 남는다."""
+        system = self.build_system()
+        messages = [{"role": "user", "content": question}]
+        text, sources = "", {}
+
+        for _ in range(MAX_API_ROUNDS):
+            response = await self.client.messages.create(
+                model=MODEL,
+                max_tokens=MAX_TOKENS,
+                system=system,
+                tools=TOOLS,
+                messages=messages,
+            )
+
+            u = response.usage
+            usage["input"] += (
+                u.input_tokens
+                + (u.cache_creation_input_tokens or 0)
+                + (u.cache_read_input_tokens or 0)
+            )
+            usage["output"] += u.output_tokens
+            if u.server_tool_use:
+                usage["searches"] += u.server_tool_use.web_search_requests or 0
+
+            for block in response.content:
+                if block.type == "text":
+                    text += block.text
+                    for citation in getattr(block, "citations", None) or []:
+                        url = getattr(citation, "url", None)
+                        if url:
+                            sources[url] = True
+
+            if response.stop_reason == "pause_turn":
+                messages.append({"role": "assistant", "content": response.content})
+                continue
+
+            if response.stop_reason == "tool_use":
+                results = []
+                for block in response.content:
+                    if block.type != "tool_use":
+                        continue
+                    result = {"type": "tool_result", "tool_use_id": block.id}
+                    try:
+                        result["content"] = run_tool(block.name, block.input)
+                    except Exception as e:
+                        result["content"] = f"오류: {e}"
+                        result["is_error"] = True
+                    results.append(result)
+                messages.append({"role": "assistant", "content": response.content})
+                messages.append({"role": "user", "content": results})
+                text = ""  # 도구 호출 전의 중간 말은 버린다
+                continue
+
+            if response.stop_reason == "max_tokens":
+                text += "\n\n(답변이 길어 여기서 줄였어요.)"
+            break
+        else:
+            text += "\n\n(처리 단계가 너무 많아 여기서 멈췄어요.)"
+
+        answer = text.strip() or "답변을 만들지 못했어요. 질문을 바꿔서 다시 시도해 주세요."
+        if sources:
+            # <>로 감싸면 링크 미리보기가 뜨지 않는다.
+            answer += "\n\n출처: " + " ".join(f"<{url}>" for url in list(sources)[:3])
+        return answer
+
+    # ───────────── 멘션 처리 ─────────────
+
+    async def reply(self, message: discord.Message, text: str):
+        # 답변에 @everyone 등이 섞여도 알림이 가지 않게 한다.
+        none = discord.AllowedMentions.none()
+        for i, chunk in enumerate(split_message(text)):
+            if i == 0:
+                await message.reply(chunk, mention_author=False, allowed_mentions=none)
+            else:
+                await message.channel.send(chunk, allowed_mentions=none)
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if message.author.bot or message.guild is None or message.guild.id != self.guild_id:
+            return
+
+        # 메시지 맨 처음이 이 봇의 멘션일 때만 반응
+        match = re.match(rf"<@!?{self.bot.user.id}>", message.content)
+        if not match:
+            return
+        question = message.content[match.end():].strip()
+
+        if not question:
+            await self.reply(message, "멘션 뒤에 질문을 적어 주세요.")
+            return
+        if len(question) > MAX_QUESTION_LENGTH:
+            await self.reply(
+                message,
+                f"질문이 너무 길어요. {MAX_QUESTION_LENGTH}자 이내로 적어 주세요. (현재 {len(question)}자)",
+            )
+            return
+
+        user_id = message.author.id
+        # 동시에 여러 번 호출해 예산을 초과해서 쓰는 것을 막는다.
+        if user_id in self.busy:
+            await self.reply(message, "이전 질문에 답하는 중이에요. 잠시만 기다려 주세요.")
+            return
+        self.busy.add(user_id)
+        try:
+            await self.handle_question(message, question)
+        except Exception:
+            traceback.print_exc()
+            await self.reply(message, "지금은 챗봇을 이용할 수 없어요. 잠시 후 다시 시도해 주세요.")
+        finally:
+            self.busy.discard(user_id)
+
+    async def handle_question(self, message: discord.Message, question: str):
+        await self.ensure_ready()
+        row = await self.get_or_create_user(message.author)
+
+        if row["blocked"]:
+            await self.reply(message, "챗봇 이용이 차단된 상태예요. 관리자에게 문의해 주세요.")
+            return
+        if (row["budget"] or 0) <= 0:
+            await self.reply(message, "오늘 사용할 수 있는 양을 모두 썼어요. 아침 6시 이후에 다시 이용해 주세요.")
+            return
+
+        usage = {"input": 0, "output": 0, "searches": 0}
+        try:
+            async with message.channel.typing():
+                answer = await self.ask_claude(question, usage)
+        finally:
+            used = usage["input"] + usage["output"]
+            if used:
+                print(
+                    f"[챗봇] user={message.author.id} 입력={usage['input']} "
+                    f"출력={usage['output']} 합계={used} 검색={usage['searches']}"
+                )
+                await self.record_usage(message.author.id, used)
+
+        await self.reply(message, answer)
+
+    # ───────────── 관리자 명령어 ─────────────
+
+    async def set_blocked(self, interaction: discord.Interaction, member: discord.Member, blocked: bool):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await self.ensure_ready()
+            await self.get_or_create_user(member)  # 기록이 없으면 먼저 등록
+            await self.pool.execute(
+                "UPDATE chatbot_usage SET blocked = $2 WHERE user_id = $1::bigint", member.id, blocked
+            )
+        except Exception:
+            traceback.print_exc()
+            await interaction.followup.send("DB 처리에 실패했어요. 로그를 확인해 주세요.", ephemeral=True)
+            return
+        state = "차단했어요" if blocked else "차단 해제했어요"
+        await interaction.followup.send(
+            f"{member.mention} 님의 챗봇 이용을 {state}.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @app_commands.command(name="챗봇차단", description="특정 사용자의 챗봇 이용을 차단합니다.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def block_user(self, interaction: discord.Interaction, user: discord.Member):
+        await self.set_blocked(interaction, user, True)
+
+    @app_commands.command(name="챗봇차단해제", description="특정 사용자의 챗봇 차단을 해제합니다.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def unblock_user(self, interaction: discord.Interaction, user: discord.Member):
+        await self.set_blocked(interaction, user, False)
+
+
+async def setup(bot: commands.Bot):
+    await bot.add_cog(ChatbotCog(bot))

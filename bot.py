@@ -23,6 +23,7 @@ async def load_cogs():
     await bot.load_extension("src.cogs.monthly_notice_cog")
     await bot.load_extension("src.cogs.anonymous_chat_cog")
     await bot.load_extension("src.cogs.countdown_cog")
+    await bot.load_extension("src.cogs.chatbot_cog")
 
 
 async def setup_hook():
