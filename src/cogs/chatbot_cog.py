@@ -32,6 +32,7 @@ MAX_QUESTION_LENGTH = 100   # 멘션을 제외한 질문 글자 수
 ENABLE_WEB_SEARCH = False   # True면 웹 검색 사용 (검색 1번에 $0.01 추가, budget에 반영 안 됨)
 MAX_SEARCHES = 2            # 검색을 켰을 때 질문 1건당 검색 횟수
 MAX_API_ROUNDS = 5          # 질문 1건당 API 호출 횟수 (무한 반복 방지)
+BUDGET_ADMIN_ID = 601348287953633312  # /사용량추가를 쓸 수 있는 사용자
 
 # 지시문과 안내문: configuration 테이블 chatbot_budget 행의 text1, text2
 # text1(지시문)을 읽지 못하면 챗봇은 동작하지 않는다. text2(안내문)는 비어 있어도 된다.
@@ -175,7 +176,7 @@ class ChatbotCog(commands.Cog):
         """역할에 따른 하루 토큰 예산. 조건을 원하는 대로 고치세요. (위에서부터 적용)"""
         role_ids = {role.id for role in member.roles}
 
-        if member.id == 601348287953633312:        # 특정 사용자
+        if member.id == BUDGET_ADMIN_ID:        # 특정 사용자
             return 100000000
         elif 1507995672987828306 in role_ids: #관리자
             return self.budget_i3
@@ -211,7 +212,7 @@ class ChatbotCog(commands.Cog):
             (used, used, user_id),
         )
 
-    # ───────────── 매일 06:00 (KST) ─────────────
+    # ───────────── 매일 07:00 (KST) ─────────────
 
     @tasks.loop(time=RESET_TIME)
     async def daily_reset(self):
@@ -460,7 +461,7 @@ class ChatbotCog(commands.Cog):
         elif full <= 0 and left <= 0:
             text = f"{user.mention} 님은 챗봇을 사용할 수 있는 예산이 없어요."
         elif left <= 0:
-            text = f"{user.mention} 님은 오늘 사용량을 다 썼어요. 아침 6시 이후에 다시 이용할 수 있어요."
+            text = f"{user.mention} 님은 오늘 사용량을 다 썼어요. 아침 7시 이후에 다시 이용할 수 있어요."
         elif full <= 0:
             text = f"{user.mention} 님은 사용량이 남아 있지만, 현재 역할의 기준 예산이 없어 비율을 계산할 수 없어요."
         else:
@@ -470,6 +471,46 @@ class ChatbotCog(commands.Cog):
 
         await interaction.followup.send(
             text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+
+    # ───────────── 사용량 추가 ─────────────
+
+    @app_commands.command(name="사용량추가", description="대상 유저의 챗봇 사용량을 추가합니다.")
+    @app_commands.rename(user="대상유저", amount="숫자")
+    @app_commands.describe(user="사용량을 추가할 사용자", amount="추가할 토큰 수")
+    @app_commands.guild_only()
+    async def add_budget(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member,
+        amount: app_commands.Range[int, 1, 1_000_000_000],
+    ):
+        if interaction.user.id != BUDGET_ADMIN_ID:
+            await interaction.response.send_message("권한이 없습니다.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await self.ensure_ready()
+            await self.get_or_create_user(user)  # 기록이 없으면 역할 예산으로 먼저 등록
+            await db.execute(
+                "UPDATE chatbot_usage SET budget = COALESCE(budget, 0) + %s::bigint "
+                "WHERE user_id = %s::bigint",
+                (amount, user.id),
+            )
+            rows = await db.fetchall(
+                "SELECT budget FROM chatbot_usage WHERE user_id = %s::bigint", (user.id,)
+            )
+        except Exception:
+            traceback.print_exc()
+            await interaction.followup.send("DB 처리에 실패했어요. 로그를 확인해 주세요.", ephemeral=True)
+            return
+
+        print(f"[챗봇] 사용량 추가: user={user.id} +{amount} -> {rows[0]['budget']}")
+        await interaction.followup.send(
+            f"{user.mention} 님에게 {amount:,}을 추가했어요. 현재 남은 양: {rows[0]['budget']:,}",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
     # ───────────── 관리자 명령어 ─────────────
