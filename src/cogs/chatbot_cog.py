@@ -426,13 +426,10 @@ class ChatbotCog(commands.Cog):
     # ───────────── 멘션 처리 ─────────────
 
     async def reply(self, message: discord.Message, text: str):
-        # 답변에 @everyone 등이 섞여도 알림이 가지 않게 한다.
+        # 답장이 아닌 일반 메시지로 보낸다. 답변에 @everyone 등이 섞여도 알림이 가지 않게 한다.
         none = discord.AllowedMentions.none()
-        for i, chunk in enumerate(split_message(text)):
-            if i == 0:
-                await message.reply(chunk, mention_author=False, allowed_mentions=none)
-            else:
-                await message.channel.send(chunk, allowed_mentions=none)
+        for chunk in split_message(text):
+            await message.channel.send(chunk, allowed_mentions=none)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
