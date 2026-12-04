@@ -5,6 +5,8 @@ DB 접속은 기존 src/db.py(psycopg3 풀 헬퍼)의 fetchall / execute 를 사
 """
 
 import asyncio
+import csv
+import io
 import os
 import re
 import secrets
@@ -32,7 +34,13 @@ MAX_QUESTION_LENGTH = 100   # 멘션을 제외한 질문 글자 수
 ENABLE_WEB_SEARCH = False   # True면 웹 검색 사용 (검색 1번에 $0.01 추가, budget에 반영 안 됨)
 MAX_SEARCHES = 2            # 검색을 켰을 때 질문 1건당 검색 횟수
 MAX_API_ROUNDS = 5          # 질문 1건당 API 호출 횟수 (무한 반복 방지)
-BUDGET_ADMIN_ID = 601348287953633312  # /사용량추가를 쓸 수 있는 사용자
+BUDGET_ADMIN_ID = 601348287953633312  # 사용량 관리자 (/사용량추가, /전체사용량리셋)
+LOG_CHANNEL_ID = 1508655103224053790  # 분기별 사용량 CSV를 올릴 채널
+QUARTER_MONTHS = (1, 4, 7, 10)        # 이 달 1일 초기화 시각에 CSV 보고 후 테이블 정리
+# 질문에 아래 표현이 있을 때만 랜덤 도구를 보낸다. (토큰 절약) 필요하면 추가/삭제하세요.
+RANDOM_KEYWORDS = (
+    "랜덤", "무작위", "뽑아", "골라", "중에", "주사위", "추첨", "섞어", "순서",
+)
 
 # 지시문과 안내문: configuration 테이블 chatbot_budget 행의 text1, text2
 # text1(지시문)을 읽지 못하면 챗봇은 동작하지 않는다. text2(안내문)는 비어 있어도 된다.
@@ -40,7 +48,7 @@ BUDGET_ADMIN_ID = 601348287953633312  # /사용량추가를 쓸 수 있는 사�
 KST = timezone(timedelta(hours=9))
 RESET_TIME = time(hour=7, minute=0, tzinfo=KST)
 
-TOOLS = [
+RANDOM_TOOLS = [
     {
         "name": "random_number",
         "description": "min 이상 max 이하의 무작위 정수 하나를 뽑는다. 숫자 뽑기, 주사위에 사용한다.",
@@ -67,13 +75,20 @@ TOOLS = [
     },
 ]
 
-if ENABLE_WEB_SEARCH:
-    TOOLS.append({
-        "type": "web_search_20250305",
-        "name": "web_search",
-        "max_uses": MAX_SEARCHES,
-        "user_location": {"type": "approximate", "country": "KR", "timezone": "Asia/Seoul"},
-    })
+WEB_SEARCH_TOOL = {
+    "type": "web_search_20250305",
+    "name": "web_search",
+    "max_uses": MAX_SEARCHES,
+    "user_location": {"type": "approximate", "country": "KR", "timezone": "Asia/Seoul"},
+}
+
+
+def tools_for(question: str) -> list[dict]:
+    """질문에 필요한 도구만 고른다."""
+    tools = list(RANDOM_TOOLS) if any(k in question for k in RANDOM_KEYWORDS) else []
+    if ENABLE_WEB_SEARCH:
+        tools.append(WEB_SEARCH_TOOL)
+    return tools
 
 
 def run_tool(name: str, args: dict) -> str:
@@ -217,6 +232,14 @@ class ChatbotCog(commands.Cog):
     @tasks.loop(time=RESET_TIME)
     async def daily_reset(self):
         # 예외가 밖으로 나가면 반복 작업이 멈추므로 여기서 모두 처리한다.
+        # 이 시각에 봇이 꺼져 있었다면 그 분기 보고는 건너뛴다.
+        today = datetime.now(KST)
+        if today.day == 1 and today.month in QUARTER_MONTHS:
+            try:
+                await self.quarterly_report()
+            except Exception:
+                print("⚠️ 챗봇 분기 보고 실패 (CSV 업로드 전 실패라면 테이블은 그대로입니다)")
+                traceback.print_exc()
         try:
             await self.reset_budgets()
         except Exception:
@@ -227,14 +250,15 @@ class ChatbotCog(commands.Cog):
     async def before_daily_reset(self):
         await self.bot.wait_until_ready()
 
-    async def reset_budgets(self):
+    async def reset_budgets(self) -> int | None:
+        """DB 설정을 다시 읽어 모든 사용자의 budget을 역할 기준으로 덮어쓴다. 초기화한 인원수를 돌려준다."""
         await self.ensure_ready()
         await self.load_budget_config()
 
         guild = self.bot.get_guild(self.guild_id)
         if guild is None:
             print("⚠️ SOURCE_GUILD_ID 서버를 찾을 수 없어 예산을 초기화하지 못했습니다.")
-            return
+            return None
 
         rows = await db.fetchall("SELECT user_id FROM chatbot_usage")
         updates = []
@@ -257,6 +281,51 @@ class ChatbotCog(commands.Cog):
                 (budget, user_id),
             )
         print(f"✅ 챗봇 예산 초기화: {len(updates)}명")
+        return len(updates)
+
+    # ───────────── 분기 보고 (1·4·7·10월 1일) ─────────────
+
+    async def quarterly_report(self):
+        """chatbot_usage를 CSV로 로그 채널에 올린 뒤, 차단되지 않은 행을 삭제한다."""
+        rows = await db.fetchall(
+            "SELECT user_id, budget, total_usage, blocked FROM chatbot_usage "
+            "ORDER BY total_usage DESC NULLS LAST"
+        )
+        guild = self.bot.get_guild(self.guild_id)
+
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(["user_id", "user_name", "budget", "total_usage", "blocked"])
+        for row in rows:
+            member = guild.get_member(int(row["user_id"])) if guild else None
+            name = member.display_name if member else ""
+            if name.startswith(("=", "+", "-", "@")):
+                name = "'" + name  # 엑셀에서 수식으로 실행되지 않게
+            writer.writerow([row["user_id"], name, row["budget"], row["total_usage"], row["blocked"]])
+
+        channel = self.bot.get_channel(LOG_CHANNEL_ID) or await self.bot.fetch_channel(LOG_CHANNEL_ID)
+        date = datetime.now(KST).strftime("%Y-%m-%d")
+        total = sum(row["total_usage"] or 0 for row in rows)
+        # 업로드가 실패하면 여기서 예외가 나므로 아래의 삭제는 실행되지 않는다.
+        await channel.send(
+            f"📊 챗봇 분기 사용량 보고 ({date}): {len(rows)}명, 총 {total:,} 토큰",
+            file=discord.File(
+                io.BytesIO(buffer.getvalue().encode("utf-8-sig")),  # 엑셀에서 한글이 깨지지 않게
+                filename=f"chatbot_usage_{date}.csv",
+            ),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+        # CSV에 담긴 사용자만 정리한다. 차단된 사용자는 남기고 누적 사용량만 0으로.
+        ids = [int(row["user_id"]) for row in rows]
+        await db.execute(
+            "DELETE FROM chatbot_usage WHERE user_id = ANY(%s::bigint[]) AND blocked IS NOT TRUE", (ids,)
+        )
+        await db.execute(
+            "UPDATE chatbot_usage SET total_usage = 0 WHERE user_id = ANY(%s::bigint[]) AND blocked IS TRUE",
+            (ids,),
+        )
+        print(f"✅ 챗봇 분기 보고 완료: {len(rows)}명")
 
     # ───────────── Claude 호출 ─────────────
 
@@ -290,14 +359,17 @@ class ChatbotCog(commands.Cog):
         """답변을 돌려준다. 중간에 오류가 나도 그때까지의 사용량은 usage에 남는다."""
         messages = [{"role": "user", "content": question}]
         text, sources = "", {}
+        tools = tools_for(question)
+        extra = {"tools": tools} if tools else {}  # 도구가 없으면 tools 항목 자체를 보내지 않는다
+        usage["tools"] = len(tools)
 
         for _ in range(MAX_API_ROUNDS):
             response = await self.client.messages.create(
                 model=MODEL,
                 max_tokens=MAX_TOKENS,
                 system=system,
-                tools=TOOLS,
                 messages=messages,
+                **extra,
             )
 
             u = response.usage
@@ -428,7 +500,7 @@ class ChatbotCog(commands.Cog):
             if used:
                 print(
                     f"[챗봇] user={message.author.id} 입력={usage['input']} "
-                    f"출력={usage['output']} 합계={used} 검색={usage['searches']}"
+                    f"출력={usage['output']} 합계={used} 검색={usage['searches']} 도구={usage.get('tools', 0)}"
                 )
                 await self.record_usage(message.author.id, used)
 
@@ -468,6 +540,10 @@ class ChatbotCog(commands.Cog):
             # 역할이 바뀌어 기준보다 많이 남은 경우에도 100%로 표시. 조금이라도 남았으면 0.0%로 보이지 않게 함
             percent = min(100.0, max(0.1, left / full * 100))
             text = f"{user.mention} 님의 남은 사용량: **{percent:.1f}%**"
+
+        if interaction.user.id == BUDGET_ADMIN_ID:
+            note = "" if rows else " (아직 DB에 등록 전)"
+            text += f"\n남은 budget: {left:,} / 역할 기준: {full:,}{note}"
 
         await interaction.followup.send(
             text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
@@ -512,6 +588,28 @@ class ChatbotCog(commands.Cog):
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    # ───────────── 전체 사용량 리셋 ─────────────
+
+    @app_commands.command(name="전체사용량리셋", description="모든 사용자의 budget을 DB 설정값으로 초기화합니다.")
+    @app_commands.guild_only()
+    async def reset_all(self, interaction: discord.Interaction):
+        if interaction.user.id != BUDGET_ADMIN_ID:
+            await interaction.response.send_message("권한이 없습니다.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            count = await self.reset_budgets()
+        except Exception:
+            traceback.print_exc()
+            await interaction.followup.send("초기화에 실패했어요. 로그를 확인해 주세요.", ephemeral=True)
+            return
+        if count is None:
+            text = "서버를 찾을 수 없어 초기화하지 못했어요."
+        else:
+            text = f"{count}명의 budget을 역할 기준값으로 초기화했어요."
+        await interaction.followup.send(text, ephemeral=True)
 
     # ───────────── 관리자 명령어 ─────────────
 
