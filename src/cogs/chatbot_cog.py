@@ -1,4 +1,4 @@
-"""@멘션 챗봇 (Claude Haiku 5.5, 대화 저장 없음).
+"""@멘션 챗봇 (Claude Haiku 5.5, 최근 대화만 메모리에 잠깐 기억).
 
 필요한 환경 변수(.env): ANTHROPIC_API_KEY, SOURCE_GUILD_ID
 DB 접속은 기존 src/db.py(psycopg3 풀 헬퍼)의 fetchall / execute 를 사용한다.
@@ -10,7 +10,9 @@ import io
 import os
 import re
 import secrets
+import time as clock
 import traceback
+from collections import deque
 from datetime import datetime, time, timedelta, timezone
 
 import discord
@@ -34,6 +36,8 @@ MAX_QUESTION_LENGTH = 100   # 멘션을 제외한 질문 글자 수
 ENABLE_WEB_SEARCH = False   # True면 웹 검색 사용 (검색 1번에 $0.01 추가, budget에 반영 안 됨)
 MAX_SEARCHES = 2            # 검색을 켰을 때 질문 1건당 검색 횟수
 MAX_API_ROUNDS = 5          # 질문 1건당 API 호출 횟수 (무한 반복 방지)
+HISTORY_TURNS = 2           # 기억할 이전 문답 수 (0이면 기억 안 함)
+HISTORY_SECONDS = 600       # 이 시간(초)이 지난 대화는 잊는다
 BUDGET_ADMIN_ID = 601348287953633312  # 사용량 관리자 (/사용량추가, /전체사용량리셋)
 LOG_CHANNEL_ID = 1508655103224053790  # 분기별 사용량 CSV를 올릴 채널
 QUARTER_MONTHS = (1, 4, 7, 10)        # 이 달 1일 초기화 시각에 CSV 보고 후 테이블 정리
@@ -124,6 +128,8 @@ class ChatbotCog(commands.Cog):
         self.client = AsyncAnthropic()
         self.guild_id = int(os.getenv("SOURCE_GUILD_ID") or 0)
         self.busy: set[int] = set()  # 답변 처리 중인 사용자
+        # (채널 ID, 사용자 ID) → 최근 (시각, 질문, 답). 재시작하면 사라진다.
+        self.history: dict[tuple[int, int], deque] = {}
         self.config_loaded = False
         self._init_lock = asyncio.Lock()
 
@@ -327,6 +333,17 @@ class ChatbotCog(commands.Cog):
         )
         print(f"✅ 챗봇 분기 보고 완료: {len(rows)}명")
 
+    # ───────────── 대화 기억 ─────────────
+
+    def recent_turns(self, key: tuple[int, int]) -> list[tuple[str, str]]:
+        """유효 시간이 지나지 않은 (질문, 답)을 오래된 순서로 돌려준다."""
+        now = clock.monotonic()
+        return [(q, a) for saved_at, q, a in self.history.get(key, ()) if now - saved_at <= HISTORY_SECONDS]
+
+    def remember(self, key: tuple[int, int], question: str, answer: str):
+        turns = self.history.setdefault(key, deque(maxlen=HISTORY_TURNS))
+        turns.append((clock.monotonic(), question, answer))
+
     # ───────────── Claude 호출 ─────────────
 
     async def build_system(self) -> list[dict] | None:
@@ -355,11 +372,18 @@ class ChatbotCog(commands.Cog):
             {"type": "text", "text": f"오늘 날짜(한국): {today}"},
         ]
 
-    async def ask_claude(self, question: str, system: list[dict], usage: dict) -> str:
+    async def ask_claude(
+        self, question: str, system: list[dict], usage: dict, turns: list[tuple[str, str]] = ()
+    ) -> str:
         """답변을 돌려준다. 중간에 오류가 나도 그때까지의 사용량은 usage에 남는다."""
-        messages = [{"role": "user", "content": question}]
+        messages = []
+        for past_question, past_answer in turns:
+            messages.append({"role": "user", "content": past_question})
+            messages.append({"role": "assistant", "content": past_answer})
+        messages.append({"role": "user", "content": question})
         text, sources = "", {}
-        tools = tools_for(question)
+        # "한 번 더" 같은 이어지는 말에도 도구가 가도록 이전 질문의 키워드까지 본다.
+        tools = tools_for(" ".join([q for q, _ in turns] + [question]))
         extra = {"tools": tools} if tools else {}  # 도구가 없으면 tools 항목 자체를 보내지 않는다
         usage["tools"] = len(tools)
 
@@ -417,6 +441,7 @@ class ChatbotCog(commands.Cog):
         else:
             text += "\n\n(처리 단계가 너무 많아 여기서 멈췄어요.)"
 
+        usage["answer_text"] = text.strip()  # 기억해 둘 답 (안내 문구만 있는 경우는 비어 있음)
         answer = text.strip() or "답변을 만들지 못했어요. 질문을 바꿔서 다시 시도해 주세요."
         if sources:
             # <>로 감싸면 링크 미리보기가 뜨지 않는다.
@@ -488,20 +513,24 @@ class ChatbotCog(commands.Cog):
             await self.reply(message, "오늘 사용할 수 있는 양을 모두 썼어요. 아침 7시 이후에 다시 이용해 주세요.")
             return
 
+        key = (message.channel.id, message.author.id)
+        turns = self.recent_turns(key)
         usage = {"input": 0, "output": 0, "searches": 0}
         try:
             async with message.channel.typing():
-                answer = await self.ask_claude(question, system, usage)
+                answer = await self.ask_claude(question, system, usage, turns)
         finally:
             used = usage["input"] + usage["output"]
             if used:
                 print(
                     f"[챗봇] user={message.author.id} 입력={usage['input']} "
-                    f"출력={usage['output']} 합계={used} 검색={usage['searches']} 도구={usage.get('tools', 0)}"
+                    f"출력={usage['output']} 합계={used} 검색={usage['searches']} 도구={usage.get('tools', 0)} 기억={len(turns)}"
                 )
                 await self.record_usage(message.author.id, used)
 
         await self.reply(message, answer)
+        if HISTORY_TURNS > 0 and usage.get("answer_text"):
+            self.remember(key, question, usage["answer_text"])
 
     # ───────────── 사용량 확인 ─────────────
 
