@@ -2,6 +2,7 @@
 
 필요한 환경 변수(.env): ANTHROPIC_API_KEY, SOURCE_GUILD_ID
 DB 접속은 기존 src/db.py(psycopg3 풀 헬퍼)의 fetchall / execute 를 사용한다.
+키워드별 정보는 chatbot_knowledge 테이블에 두고, 질문에 키워드가 있을 때만 system에 붙인다.
 """
 
 import asyncio
@@ -46,8 +47,29 @@ RANDOM_KEYWORDS = (
     "랜덤", "무작위", "뽑아", "골라", "중에", "주사위", "추첨", "섞어", "순서",
 )
 
+# 지식 테이블 chatbot_knowledge (id, keywords text[], content, enabled, required_level)
+# 질문(직전 질문 포함)에 keywords 중 하나라도 들어 있고 열람 레벨이 충분할 때만 content를 system에 붙인다.
+KNOWLEDGE_MAX_ITEMS = 3           # 질문 1건당 붙이는 항목 수
+KNOWLEDGE_MAX_CHARS = 500         # 항목 1개의 최대 글자 수 (넘으면 잘라서 읽는다)
+KNOWLEDGE_TOTAL_CHARS = 1200      # 질문 1건에 붙이는 항목들의 글자 수 합계 상한
+KNOWLEDGE_REFRESH_MINUTES = 10    # 공용 캐시를 DB에서 다시 읽는 간격 (/지식갱신 으로 즉시 갱신)
+KNOWLEDGE_MIN_KEYWORD_LENGTH = 2  # 이보다 짧은 키워드는 오탐이 많아 무시한다.
+
+# 지식 열람 레벨: 역할 ID → 레벨. 역할이 여러 개면 가장 높은 레벨, 해당 역할이 없으면 0.
+# required_level 이 0이면 누구나, 숫자가 클수록 높은 레벨만 볼 수 있다.
+ROLE_LEVELS = {
+    1507981641656565851: 1,  # Player
+    1507980081581002802: 2,  # GM
+    1575420473016193095: 3,  # Elite Player
+    1575420411120853012: 4,  # Elite GM
+    1543525517917950004: 5,  # 부관리자
+    1507995672987828306: 6,  # 관리자
+}
+BUDGET_ADMIN_LEVEL = 6  # 사용량 관리자(BUDGET_ADMIN_ID)의 레벨
+
 # 지시문과 안내문: configuration 테이블 chatbot_budget 행의 text1, text2
 # text1(지시문)을 읽지 못하면 챗봇은 동작하지 않는다. text2(안내문)는 비어 있어도 된다.
+# text2에는 항상 필요한 핵심만 적고, 길거나 가끔 필요한 정보는 chatbot_knowledge에 둔다.
 
 KST = timezone(timedelta(hours=9))
 RESET_TIME = time(hour=7, minute=0, tzinfo=KST)
@@ -132,6 +154,8 @@ class ChatbotCog(commands.Cog):
         self.history: dict[tuple[int, int], deque] = {}
         self.config_loaded = False
         self._init_lock = asyncio.Lock()
+        # 공용 지식 캐시: [{"id", "keywords", "content", "level"}]. 재시작하면 DB에서 다시 읽는다.
+        self.knowledge: list[dict] = []
 
         # configuration 테이블의 chatbot_budget 값
         self.budget_i1: int = 0
@@ -153,9 +177,11 @@ class ChatbotCog(commands.Cog):
             print("⚠️ 챗봇 DB 초기화 실패 (다음 호출 때 다시 시도)")
             traceback.print_exc()
         self.daily_reset.start()
+        self.knowledge_refresh.start()  # 시작하자마자 한 번 읽고, 이후 주기적으로 갱신
 
     async def cog_unload(self):
         self.daily_reset.cancel()
+        self.knowledge_refresh.cancel()
 
     async def ensure_ready(self):
         async with self._init_lock:
@@ -344,6 +370,101 @@ class ChatbotCog(commands.Cog):
         turns = self.history.setdefault(key, deque(maxlen=HISTORY_TURNS))
         turns.append((clock.monotonic(), question, answer))
 
+    # ───────────── 지식 (chatbot_knowledge) ─────────────
+
+    def level_for(self, member: discord.Member) -> int:
+        """지식 열람 레벨. 가진 역할 중 가장 높은 레벨 (해당 역할이 없으면 0)."""
+        if member.id == BUDGET_ADMIN_ID:
+            return BUDGET_ADMIN_LEVEL
+        return max((ROLE_LEVELS.get(role.id, 0) for role in member.roles), default=0)
+
+    @staticmethod
+    def normalize(text: str) -> str:
+        """비교용: 소문자로 바꾸고 연속된 공백을 하나로 줄인다."""
+        return " ".join(text.lower().split())
+
+    async def load_knowledge(self) -> tuple[int, int, int]:
+        """chatbot_knowledge를 읽어 공용 캐시를 통째로 교체한다.
+        (읽은 수, 제외한 수, 길이 초과로 자른 수)를 돌려준다. DB 오류가 나면 예외가 나가고 기존 캐시는 그대로 남는다."""
+        rows = await db.fetchall(
+            "SELECT id, keywords, content, required_level FROM chatbot_knowledge "
+            "WHERE enabled ORDER BY id"
+        )
+        items, skipped, truncated = [], 0, 0
+        for row in rows:
+            keywords = [self.normalize(k) for k in (row["keywords"] or []) if k]
+            keywords = [k for k in keywords if len(k) >= KNOWLEDGE_MIN_KEYWORD_LENGTH]
+            content = (row["content"] or "").strip()
+            if not keywords or not content:
+                print(
+                    f"⚠️ 챗봇 지식 id={row['id']} 제외: "
+                    f"{KNOWLEDGE_MIN_KEYWORD_LENGTH}자 이상 키워드 또는 본문이 없습니다."
+                )
+                skipped += 1
+                continue
+            if len(content) > KNOWLEDGE_MAX_CHARS:
+                print(f"⚠️ 챗봇 지식 id={row['id']}: 본문이 {len(content)}자라 {KNOWLEDGE_MAX_CHARS}자로 잘랐습니다.")
+                content = content[:KNOWLEDGE_MAX_CHARS]
+                truncated += 1
+            items.append(
+                {
+                    "id": row["id"],
+                    "keywords": keywords,
+                    "content": content,
+                    "level": row["required_level"] or 0,
+                }
+            )
+        self.knowledge = items  # 한 번에 교체해서, 읽는 도중의 반쯤 바뀐 목록이 보이지 않게 한다.
+        print(f"✅ 챗봇 지식 로드: {len(items)}개 (제외 {skipped}, 잘림 {truncated})")
+        return len(items), skipped, truncated
+
+    @tasks.loop(minutes=KNOWLEDGE_REFRESH_MINUTES)
+    async def knowledge_refresh(self):
+        # 예외가 밖으로 나가면 반복 작업이 멈추므로 여기서 처리한다. 실패하면 이전 캐시를 계속 쓴다.
+        try:
+            await self.load_knowledge()
+        except Exception:
+            print("⚠️ 챗봇 지식 갱신 실패 (이전 캐시를 계속 사용합니다)")
+            traceback.print_exc()
+
+    def find_knowledge(self, question: str, past_questions: list[str], level: int) -> list[dict]:
+        """질문(직전 질문 포함)에 키워드가 들어 있고 열람 레벨이 되는 항목을 최대 개수까지 고른다.
+        지금 질문에서 걸린 항목이 먼저, 그다음 긴(구체적인) 키워드, 같으면 id 순이다."""
+        texts = [self.normalize(t) for t in (*past_questions, question)]
+        hits = []
+        for item in self.knowledge:
+            if item["level"] > level:
+                continue
+            matched = [k for k in item["keywords"] if any(k in t for t in texts)]
+            if matched:
+                in_question = any(k in texts[-1] for k in matched)
+                hits.append((in_question, max(len(k) for k in matched), item))
+        hits.sort(key=lambda hit: (not hit[0], -hit[1], hit[2]["id"]))
+
+        chosen, total = [], 0
+        for _, _, item in hits:
+            if len(chosen) >= KNOWLEDGE_MAX_ITEMS:
+                break
+            if total + len(item["content"]) > KNOWLEDGE_TOTAL_CHARS:
+                continue  # 합계를 넘기면 이 항목은 빼고, 더 짧은 다음 항목이 들어갈 수 있는지 본다.
+            chosen.append(item)
+            total += len(item["content"])
+        return chosen
+
+    @staticmethod
+    def knowledge_block(items: list[dict]) -> dict:
+        """고른 항목을 system에 붙일 블록으로 만든다. (캐시 지점 뒤에 붙으므로 cache_control은 넣지 않는다.)"""
+        body = "\n".join(f"<정보>\n{item['content']}\n</정보>" for item in items)
+        return {
+            "type": "text",
+            "text": (
+                "<참고정보>\n"
+                "이 질문과 관련된 서버 정보야. 관련 있을 때만 이 내용을 근거로 답하고, 내용에 없는 세부 사항은 지어내지 마.\n"
+                f"{body}\n"
+                "</참고정보>"
+            ),
+        }
+
     # ───────────── Claude 호출 ─────────────
 
     async def build_system(self) -> list[dict] | None:
@@ -515,6 +636,10 @@ class ChatbotCog(commands.Cog):
 
         key = (message.channel.id, message.author.id)
         turns = self.recent_turns(key)
+        # 질문(직전 질문 포함)에 맞는 지식만 캐시 지점 뒤에 붙인다. 메모리 캐시만 보므로 DB 호출은 없다.
+        knowledge = self.find_knowledge(question, [q for q, _ in turns], self.level_for(message.author))
+        if knowledge:
+            system = system + [self.knowledge_block(knowledge)]
         usage = {"input": 0, "output": 0, "searches": 0}
         try:
             async with message.channel.typing():
@@ -524,7 +649,8 @@ class ChatbotCog(commands.Cog):
             if used:
                 print(
                     f"[챗봇] user={message.author.id} 입력={usage['input']} "
-                    f"출력={usage['output']} 합계={used} 검색={usage['searches']} 도구={usage.get('tools', 0)} 기억={len(turns)}"
+                    f"출력={usage['output']} 합계={used} 검색={usage['searches']} 도구={usage.get('tools', 0)} 기억={len(turns)} "
+                    f"지식={[item['id'] for item in knowledge]}"
                 )
                 await self.record_usage(message.author.id, used)
 
@@ -671,6 +797,29 @@ class ChatbotCog(commands.Cog):
     @app_commands.checks.has_permissions(administrator=True)
     async def unblock_user(self, interaction: discord.Interaction, user: discord.Member):
         await self.set_blocked(interaction, user, False)
+
+    @app_commands.command(name="지식갱신", description="챗봇 지식(chatbot_knowledge)을 DB에서 지금 바로 다시 읽습니다.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def refresh_knowledge(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            loaded, skipped, truncated = await self.load_knowledge()
+        except Exception:
+            traceback.print_exc()
+            await interaction.followup.send(
+                "지식을 읽지 못했어요. 이전에 읽은 내용을 계속 쓰고 있어요. 로그를 확인해 주세요.", ephemeral=True
+            )
+            return
+        text = f"지식 {loaded}개를 다시 읽었어요."
+        if skipped:
+            text += f"\n키워드나 본문에 문제가 있어 제외된 항목: {skipped}개"
+        if truncated:
+            text += f"\n{KNOWLEDGE_MAX_CHARS}자를 넘어 잘린 항목: {truncated}개"
+        if skipped or truncated:
+            text += "\n(어느 항목인지는 로그에 id로 남아 있어요.)"
+        await interaction.followup.send(text, ephemeral=True)
 
 
 async def setup(bot: commands.Bot):
