@@ -3,6 +3,8 @@
 필요한 환경 변수(.env): ANTHROPIC_API_KEY, SOURCE_GUILD_ID
 DB 접속은 기존 src/db.py(psycopg3 풀 헬퍼)의 fetchall / execute 를 사용한다.
 키워드별 정보는 chatbot_knowledge 테이블에 두고, 질문에 키워드가 있을 때만 system에 붙인다.
+봇을 멘션하거나, 봇이 보낸 메시지에 답장(reply)하면 응답한다.
+기억에 없는 봇 메시지에 답장하면 그 원본도 질문과 함께 보낸다.
 """
 
 import asyncio
@@ -46,6 +48,9 @@ QUARTER_MONTHS = (1, 4, 7, 10)        # 이 달 1일 초기화 시각에 CSV 보
 RANDOM_KEYWORDS = (
     "랜덤", "무작위", "뽑아", "골라", "중에", "주사위", "추첨", "섞어", "순서",
 )
+
+# 기억에 없는 봇 메시지에 답장하면(다른 사람이 받은 답변, 10분 지난 답변 등) 그 원본을 질문과 함께 보낸다.
+REPLY_CONTEXT_CHARS = 500  # 원본을 보낼 최대 글자 수 (넘으면 자름, 0이면 원본을 보내지 않음)
 
 # 지식 테이블 chatbot_knowledge (id, keywords text[], content, enabled, required_level)
 # 질문(직전 질문 포함)에 keywords 중 하나라도 들어 있고 열람 레벨이 충분할 때만 content를 system에 붙인다.
@@ -364,11 +369,19 @@ class ChatbotCog(commands.Cog):
     def recent_turns(self, key: tuple[int, int]) -> list[tuple[str, str]]:
         """유효 시간이 지나지 않은 (질문, 답)을 오래된 순서로 돌려준다."""
         now = clock.monotonic()
-        return [(q, a) for saved_at, q, a in self.history.get(key, ()) if now - saved_at <= HISTORY_SECONDS]
+        return [(q, a) for saved_at, q, a, _ in self.history.get(key, ()) if now - saved_at <= HISTORY_SECONDS]
 
-    def remember(self, key: tuple[int, int], question: str, answer: str):
+    def remembers_message(self, key: tuple[int, int], message_id: int) -> bool:
+        """이 메시지가 아직 잊히지 않은 최근 대화에서 봇이 보낸 답변이면 True."""
+        now = clock.monotonic()
+        return any(
+            message_id in ids for saved_at, _, _, ids in self.history.get(key, ()) if now - saved_at <= HISTORY_SECONDS
+        )
+
+    def remember(self, key: tuple[int, int], question: str, answer: str, message_ids: tuple[int, ...] = ()):
+        """message_ids: 이 답을 보낸 디스코드 메시지 ID들 (그 메시지에 답장했는지 알아보는 데 쓴다)."""
         turns = self.history.setdefault(key, deque(maxlen=HISTORY_TURNS))
-        turns.append((clock.monotonic(), question, answer))
+        turns.append((clock.monotonic(), question, answer, tuple(message_ids)))
 
     # ───────────── 지식 (chatbot_knowledge) ─────────────
 
@@ -494,14 +507,19 @@ class ChatbotCog(commands.Cog):
         ]
 
     async def ask_claude(
-        self, question: str, system: list[dict], usage: dict, turns: list[tuple[str, str]] = ()
+        self, question: str, system: list[dict], usage: dict, turns: list[tuple[str, str]] = (), quoted: str = ""
     ) -> str:
-        """답변을 돌려준다. 중간에 오류가 나도 그때까지의 사용량은 usage에 남는다."""
+        """답변을 돌려준다. 중간에 오류가 나도 그때까지의 사용량은 usage에 남는다.
+        quoted: 답장한 원본 메시지 (이번 호출에만 질문 앞에 붙이고, 대화 기억에는 넣지 않는다)."""
         messages = []
         for past_question, past_answer in turns:
             messages.append({"role": "user", "content": past_question})
             messages.append({"role": "assistant", "content": past_answer})
-        messages.append({"role": "user", "content": question})
+        if quoted:
+            content = f"내가 아래 메시지에 답장하는 중이야.\n<답장한_메시지>\n{quoted}\n</답장한_메시지>\n\n{question}"
+        else:
+            content = question
+        messages.append({"role": "user", "content": content})
         text, sources = "", {}
         # "한 번 더" 같은 이어지는 말에도 도구가 가도록 이전 질문의 키워드까지 본다.
         tools = tools_for(" ".join([q for q, _ in turns] + [question]))
@@ -571,26 +589,51 @@ class ChatbotCog(commands.Cog):
 
     # ───────────── 멘션 처리 ─────────────
 
-    async def reply(self, message: discord.Message, text: str):
+    async def reply(self, message: discord.Message, text: str) -> tuple[int, ...]:
+        """답변을 보내고, 보낸 메시지들의 ID를 돌려준다."""
         # 답장이 아닌 일반 메시지로 보낸다. 답변에 @everyone 등이 섞여도 알림이 가지 않게 한다.
         none = discord.AllowedMentions.none()
+        ids = []
         for chunk in split_message(text):
-            await message.channel.send(chunk, allowed_mentions=none)
+            sent = await message.channel.send(chunk, allowed_mentions=none)
+            ids.append(sent.id)
+        return tuple(ids)
+
+    async def replied_bot_message(self, message: discord.Message) -> discord.Message | None:
+        """이 봇이 보낸 메시지에 대한 답장이면 그 원본 메시지를, 아니면 None을 돌려준다.
+        (스레드 생성 같은 시스템 메시지는 답장이 아니므로 제외)"""
+        ref = message.reference
+        if message.type != discord.MessageType.reply or ref is None:
+            return None
+        replied = ref.resolved if ref.resolved is not None else ref.cached_message
+        if replied is None and ref.message_id:
+            try:  # 디스코드가 원본을 같이 주지 않은 드문 경우에만 직접 가져온다.
+                replied = await message.channel.fetch_message(ref.message_id)
+            except discord.HTTPException:
+                return None
+        author = getattr(replied, "author", None)  # 삭제된 원본(DeletedReferencedMessage)에는 author가 없다.
+        return replied if author is not None and author.id == self.bot.user.id else None
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         if message.author.bot or message.guild is None or message.guild.id != self.guild_id:
             return
 
-        # 메시지 맨 처음이 이 봇의 멘션일 때만 반응
+        # 메시지 맨 처음이 이 봇의 멘션이거나, 이 봇이 보낸 메시지에 대한 답장일 때만 반응
         match = re.match(rf"<@!?{self.bot.user.id}>", message.content)
-        if not match:
+        replied = await self.replied_bot_message(message)  # 봇 메시지에 답장한 경우의 원본 (아니면 None)
+        if match:
+            question = message.content[match.end():].strip()
+            if not question:
+                await self.reply(message, "멘션 뒤에 질문을 적어 주세요.")
+                return
+        elif replied is not None:
+            question = message.content.strip()
+            if not question:
+                return  # 글 없이 이미지 등만 답장한 경우는 무시한다.
+        else:
             return
-        question = message.content[match.end():].strip()
 
-        if not question:
-            await self.reply(message, "멘션 뒤에 질문을 적어 주세요.")
-            return
         if len(question) > MAX_QUESTION_LENGTH:
             await self.reply(
                 message,
@@ -605,14 +648,16 @@ class ChatbotCog(commands.Cog):
             return
         self.busy.add(user_id)
         try:
-            await self.handle_question(message, question)
+            await self.handle_question(message, question, replied)
         except Exception:
             traceback.print_exc()
             await self.reply(message, "지금은 챗봇을 이용할 수 없어요. 잠시 후 다시 시도해 주세요.")
         finally:
             self.busy.discard(user_id)
 
-    async def handle_question(self, message: discord.Message, question: str):
+    async def handle_question(
+        self, message: discord.Message, question: str, replied: discord.Message | None = None
+    ):
         # 지시문을 가장 먼저 읽는다. 실패하면 API를 호출하지 않는다.
         try:
             system = await self.build_system()
@@ -636,27 +681,36 @@ class ChatbotCog(commands.Cog):
 
         key = (message.channel.id, message.author.id)
         turns = self.recent_turns(key)
-        # 질문(직전 질문 포함)에 맞는 지식만 캐시 지점 뒤에 붙인다. 메모리 캐시만 보므로 DB 호출은 없다.
-        knowledge = self.find_knowledge(question, [q for q, _ in turns], self.level_for(message.author))
+
+        # 기억에 없는 봇 메시지에 답장한 경우에만 그 원본을 같이 보낸다. (기억에 있으면 이미 대화에 들어 있다.)
+        quoted = ""
+        if replied is not None and REPLY_CONTEXT_CHARS > 0 and not self.remembers_message(key, replied.id):
+            quoted = (replied.content or "").strip()
+            if len(quoted) > REPLY_CONTEXT_CHARS:
+                quoted = quoted[:REPLY_CONTEXT_CHARS] + "…"
+
+        # 질문(직전 질문, 답장한 원본 포함)에 맞는 지식만 캐시 지점 뒤에 붙인다. 메모리 캐시만 보므로 DB 호출은 없다.
+        past_texts = [q for q, _ in turns] + ([quoted] if quoted else [])
+        knowledge = self.find_knowledge(question, past_texts, self.level_for(message.author))
         if knowledge:
             system = system + [self.knowledge_block(knowledge)]
         usage = {"input": 0, "output": 0, "searches": 0}
         try:
             async with message.channel.typing():
-                answer = await self.ask_claude(question, system, usage, turns)
+                answer = await self.ask_claude(question, system, usage, turns, quoted)
         finally:
             used = usage["input"] + usage["output"]
             if used:
                 print(
                     f"[챗봇] user={message.author.id} 입력={usage['input']} "
                     f"출력={usage['output']} 합계={used} 검색={usage['searches']} 도구={usage.get('tools', 0)} 기억={len(turns)} "
-                    f"지식={[item['id'] for item in knowledge]}"
+                    f"지식={[item['id'] for item in knowledge]} 원본={len(quoted)}"
                 )
                 await self.record_usage(message.author.id, used)
 
-        await self.reply(message, answer)
+        sent_ids = await self.reply(message, answer)
         if HISTORY_TURNS > 0 and usage.get("answer_text"):
-            self.remember(key, question, usage["answer_text"])
+            self.remember(key, question, usage["answer_text"], sent_ids)
 
     # ───────────── 사용량 확인 ─────────────
 
