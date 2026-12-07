@@ -44,7 +44,7 @@ HISTORY_SECONDS = 600       # 이 시간(초)이 지난 대화는 잊는다
 BUDGET_ADMIN_ID = 601348287953633312  # 사용량 관리자 (/사용량추가, /전체사용량리셋)
 LOG_CHANNEL_ID = 1508655103224053790  # 분기별 사용량 CSV를 올릴 채널
 QUARTER_MONTHS = (1, 4, 7, 10)        # 이 달 1일 초기화 시각에 CSV 보고 후 테이블 정리
-# 질문에 아래 표현이 있을 때만 랜덤 도구를 보낸다. (토큰 절약) 필요하면 추가/삭제하세요.
+# 질문(과 use_bot_tool=true인 지식의 본문)에 아래 표현이 있을 때만 랜덤 도구를 보낸다. (토큰 절약) 필요하면 추가/삭제하세요.
 RANDOM_KEYWORDS = (
     "랜덤", "무작위", "뽑아", "골라", "중에", "주사위", "추첨", "섞어", "순서",
 )
@@ -58,13 +58,15 @@ ANSWER_TIMEOUT_SECONDS = 180  # 질문 1건(재시도, 도구 호출 포함)의 
 
 HISTORY_PRUNE_KEYS = 200  # 대화 기억의 (채널, 사용자) 키가 이만큼 넘으면 이미 잊힌 키를 정리한다.
 
-# 지식 테이블 chatbot_knowledge (id, keywords, keywords_must, keywords_exclude, content, enabled, required_level)
+# 지식 테이블 chatbot_knowledge (id, keywords, keywords_must, keywords_exclude, content, enabled, required_level, use_bot_tool)
 # 먼저 지금 질문만 보고, 안 맞으면 직전 질문(과 답장한 원본)까지 함께 봐서, 아래 조건을 모두 만족하고
 # 열람 레벨이 충분할 때만 content를 system에 붙인다.
 #   keywords         : 하나라도 들어 있어야 한다. (비어 있으면 이 조건은 건너뜀)
 #   keywords_must    : 전부 들어 있어야 한다.
 #   keywords_exclude : 하나라도 들어 있으면 안 된다. (전부 없어야 한다)
 # keywords와 keywords_must가 둘 다 비어 있는 항목은 쓸 수 없어서 제외한다.
+# use_bot_tool (기본 false): true인 항목이 선택되면, 그 본문에 도구 키워드(예: 랜덤)가 있을 때도 도구를 붙인다.
+#   false인 항목의 본문은 도구 판단에 쓰지 않는다. 도구 종류가 늘어도 이 플래그 하나로 공통 적용된다.
 KNOWLEDGE_MAX_ITEMS = 3           # 질문 1건당 붙이는 항목 수
 KNOWLEDGE_MAX_CHARS = 500         # 항목 1개의 최대 글자 수 (넘으면 잘라서 읽는다)
 KNOWLEDGE_TOTAL_CHARS = 1200      # 질문 1건에 붙이는 항목들의 글자 수 합계 상한
@@ -128,9 +130,11 @@ WEB_SEARCH_TOOL = {
 }
 
 
-def tools_for(question: str) -> list[dict]:
-    """질문에 필요한 도구만 고른다."""
-    tools = list(RANDOM_TOOLS) if any(k in question for k in RANDOM_KEYWORDS) else []
+def tools_for(question: str, knowledge_text: str = "") -> list[dict]:
+    """필요한 도구만 고른다. question은 질문(직전 질문 포함), knowledge_text는 use_bot_tool=true인 지식의 본문.
+    도구가 늘어나면 둘을 합친 text에 대해 도구별 키워드를 검사하면 된다."""
+    text = f"{question}\n{knowledge_text}"
+    tools = list(RANDOM_TOOLS) if any(k in text for k in RANDOM_KEYWORDS) else []
     if ENABLE_WEB_SEARCH:
         tools.append(WEB_SEARCH_TOOL)
     return tools
@@ -436,7 +440,7 @@ class ChatbotCog(commands.Cog):
         """chatbot_knowledge를 읽어 공용 캐시를 통째로 교체한다.
         (읽은 수, 제외한 수, 길이 초과로 자른 수)를 돌려준다. DB 오류가 나면 예외가 나가고 기존 캐시는 그대로 남는다."""
         rows = await db.fetchall(
-            "SELECT id, keywords, keywords_must, keywords_exclude, content, required_level "
+            "SELECT id, keywords, keywords_must, keywords_exclude, content, required_level, use_bot_tool "
             "FROM chatbot_knowledge WHERE enabled ORDER BY id"
         )
         items, skipped, truncated = [], 0, 0
@@ -467,6 +471,7 @@ class ChatbotCog(commands.Cog):
                     "exclude": exclude,
                     "content": content,
                     "level": row["required_level"] or 0,
+                    "use_tool": bool(row["use_bot_tool"]),  # NULL이면 false
                 }
             )
         self.knowledge = items  # 한 번에 교체해서, 읽는 도중의 반쯤 바뀐 목록이 보이지 않게 한다.
@@ -586,10 +591,12 @@ class ChatbotCog(commands.Cog):
         ]
 
     async def ask_claude(
-        self, question: str, system: list[dict], usage: dict, turns: list[tuple[str, str]] = (), quoted: str = ""
+        self, question: str, system: list[dict], usage: dict, turns: list[tuple[str, str]] = (), quoted: str = "",
+        knowledge_text: str = "",
     ) -> str:
         """답변을 돌려준다. 중간에 오류가 나도 그때까지의 사용량은 usage에 남는다.
-        quoted: 답장한 원본 메시지 (이번 호출에만 질문 앞에 붙이고, 대화 기억에는 넣지 않는다)."""
+        quoted: 답장한 원본 메시지 (이번 호출에만 질문 앞에 붙이고, 대화 기억에는 넣지 않는다).
+        knowledge_text: use_bot_tool=true인 지식의 본문 (도구 판단에만 쓴다)."""
         messages = []
         for past_question, past_answer in turns:
             messages.append({"role": "user", "content": past_question})
@@ -601,7 +608,7 @@ class ChatbotCog(commands.Cog):
         messages.append({"role": "user", "content": content})
         text, sources = "", {}
         # "한 번 더" 같은 이어지는 말에도 도구가 가도록 이전 질문의 키워드까지 본다.
-        tools = tools_for(" ".join([q for q, _ in turns] + [question]))
+        tools = tools_for(" ".join([q for q, _ in turns] + [question]), knowledge_text)
         extra = {"tools": tools} if tools else {}  # 도구가 없으면 tools 항목 자체를 보내지 않는다
         usage["tools"] = len(tools)
 
@@ -787,10 +794,13 @@ class ChatbotCog(commands.Cog):
         if knowledge:
             system = system + [self.knowledge_block(knowledge)]
         usage = {"input": 0, "output": 0, "searches": 0}
+        # 선택된 지식 중 use_bot_tool=true인 것의 본문만 도구 판단에 쓴다.
+        knowledge_text = "\n".join(item["content"] for item in knowledge if item["use_tool"])
         try:
             async with message.channel.typing():
                 answer = await asyncio.wait_for(
-                    self.ask_claude(question, system, usage, turns, quoted), timeout=ANSWER_TIMEOUT_SECONDS
+                    self.ask_claude(question, system, usage, turns, quoted, knowledge_text),
+                    timeout=ANSWER_TIMEOUT_SECONDS
                 )
         except asyncio.TimeoutError:
             print(f"⚠️ 챗봇: user={message.author.id} 답변이 {ANSWER_TIMEOUT_SECONDS}초 안에 끝나지 않아 중단했습니다.")

@@ -19,6 +19,19 @@ countdown_cog.py
 DB 접근은 db.py(psycopg3 풀 헬퍼)의 fetchall / execute 를 사용한다.
 (db.py 에 fetchall 이 추가된 버전이 필요함)
 테이블 컬럼: message_id, submessage_id, channel_id, creator_id, end_timestamp
+
+────────────────────────────────────────────────────────────────
+/가위바위보 — 누구나 쓸 수 있는 가위바위보 (DB 없이 메모리만 사용)
+- 명령어를 쓰면 "가위바위보가 시작되었습니다. / 참가자 : ..." 메시지와 버튼 4개가 생긴다.
+    [✌️가위] [✊바위] [✋보] [❗결과 보기]
+- [가위]/[바위]/[보] : 누른 사람의 선택을 메모리에 저장하고, 메시지의 참가자 목록을 갱신한다.
+    * 선택은 비공개(목록에는 멘션만 나옴). 이미 참가한 사람이 다른 버튼을 누르면 선택이 바뀐다.
+- [결과 보기] : 컨트롤 메시지를 지우고 승자/패자(또는 무승부)를 멘션으로 알려준다. 누구나 누를 수 있다.
+    * 참가자가 2명 미만이면 결과를 내지 않고 안내만 한다 (게임은 계속).
+- 승패 규칙: 가위 > 보, 바위 > 가위, 보 > 바위.
+    * 나온 종류가 2가지  → 이기는 쪽이 승자, 진 쪽이 패자.
+    * 나온 종류가 1가지(전원 같음) 또는 3가지(가위·바위·보 모두 나옴) → 무승부.
+- 마지막 조작 후 RPS_TIMEOUT 초가 지나면 게임이 자동 종료된다 (버튼 제거).
 """
 
 from __future__ import annotations
@@ -27,7 +40,7 @@ import asyncio
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import discord
 from discord import app_commands
@@ -66,6 +79,21 @@ SQL_DELETE = "DELETE FROM countdowntimer WHERE message_id = %s"
 
 # 카운트다운이 하나라도 있으면 1, 없으면 0
 countdown_switch = 0
+
+# ── 가위바위보 설정 ───────────────────────────────────────────────
+RPS_TIMEOUT = 600                    # 마지막 조작 후 이 시간(초)이 지나면 게임 자동 종료
+RPS_MAX_PLAYERS = 50                 # 한 게임의 최대 참가자 수 (멘션 목록이 메시지 길이 제한 2000자를 넘지 않게)
+RPS_RESULT_PING = False              # True 면 결과 메시지의 멘션이 실제 알림으로 간다. False 면 표시만 한다.
+RPS_START_MESSAGE = "가위바위보가 시작되었습니다."
+RPS_EXPIRED_MESSAGE = "가위바위보가 시간이 지나 종료되었습니다."
+# key → (이름, 이모지). 결과 출력 순서도 이 순서를 따른다.
+RPS_CHOICES = {
+    "scissors": ("가위", "✌️"),
+    "rock": ("바위", "✊"),
+    "paper": ("보", "✋"),
+}
+# key 가 value 를 이긴다
+RPS_BEATS = {"scissors": "paper", "rock": "scissors", "paper": "rock"}
 
 
 # ── 표시 형식 ─────────────────────────────────────────────────────
@@ -131,6 +159,85 @@ def make_view(cog: "CountdownCog", resume: bool) -> discord.ui.View:
     return view
 
 
+# ── 가위바위보: 판정 / 표시 / 버튼 ────────────────────────────────
+
+@dataclass
+class RpsGame:
+    """가위바위보 한 판의 상태 (메모리에만 존재)."""
+    choices: dict[int, str] = field(default_factory=dict)   # user_id → RPS_CHOICES 의 key (참가 순서 유지)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # 선택/결과 처리를 한 줄로 세워서 순서를 보장
+    finished: bool = False
+    channel_id: int | None = None     # 타이머 종료 시 메시지를 정리하기 위한 위치
+    message_id: int | None = None
+
+
+def judge_rps(choices: dict[int, str]) -> str | None:
+    """이긴 쪽의 key 를 돌려준다. 무승부면 None.
+    나온 종류가 2가지일 때만 승부가 난다. (1가지 = 전원 같음, 3가지 = 가위·바위·보 모두 나옴 → 무승부)"""
+    kinds = set(choices.values())
+    if len(kinds) != 2:
+        return None
+    a, b = kinds
+    return a if RPS_BEATS[a] == b else b
+
+
+def _rps_mentions(choices: dict[int, str], key: str) -> str:
+    return " ".join(f"<@{uid}>" for uid, k in choices.items() if k == key)
+
+
+def rps_progress_text(game: RpsGame) -> str:
+    """진행 중 메시지: 참가자 멘션 목록 (누가 뭘 냈는지는 보여주지 않는다)."""
+    mentions = " ".join(f"<@{uid}>" for uid in game.choices)
+    return f"{RPS_START_MESSAGE}\n참가자 : {mentions}"
+
+
+def rps_result_text(choices: dict[int, str]) -> str:
+    """결과 메시지. 승자/패자 목록 또는 무승부."""
+    winner = judge_rps(choices)
+    lines = ["🎉 **가위바위보 결과**"]
+    if winner is None:
+        lines.append("🤝 **무승부입니다!**")
+        for key, (name, emoji) in RPS_CHOICES.items():
+            who = _rps_mentions(choices, key)
+            if who:
+                lines.append(f"{emoji} {name} : {who}")
+    else:
+        loser = RPS_BEATS[winner]
+        w_name, w_emoji = RPS_CHOICES[winner]
+        l_name, l_emoji = RPS_CHOICES[loser]
+        lines.append(f"🏆 승자 ({w_emoji} {w_name}) : {_rps_mentions(choices, winner)}")
+        lines.append(f"😢 패자 ({l_emoji} {l_name}) : {_rps_mentions(choices, loser)}")
+    return "\n".join(lines)
+
+
+class RpsView(discord.ui.View):
+    """[✌️가위] [✊바위] [✋보] [❗결과 보기]. 게임 하나당 뷰 하나 (메모리 전용이라 persistent 아님)."""
+
+    def __init__(self, cog: "CountdownCog", game: RpsGame):
+        super().__init__(timeout=RPS_TIMEOUT)   # 마지막 조작 후 RPS_TIMEOUT 초
+        self.cog = cog
+        self.game = game
+
+    @discord.ui.button(label="가위", emoji="✌️", style=discord.ButtonStyle.secondary)
+    async def scissors(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.cog.rps_choose(self, interaction, "scissors")
+
+    @discord.ui.button(label="바위", emoji="✊", style=discord.ButtonStyle.secondary)
+    async def rock(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.cog.rps_choose(self, interaction, "rock")
+
+    @discord.ui.button(label="보", emoji="✋", style=discord.ButtonStyle.secondary)
+    async def paper(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.cog.rps_choose(self, interaction, "paper")
+
+    @discord.ui.button(label="결과 보기", emoji="❗", style=discord.ButtonStyle.primary)
+    async def result(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.cog.rps_result(self, interaction)
+
+    async def on_timeout(self):
+        await self.cog.rps_expire(self)
+
+
 @dataclass
 class Timer:
     message_id: int               # 원글 (이모지 시계)
@@ -151,6 +258,7 @@ class CountdownCog(commands.Cog):
         # 만드는 중인 타이머 수 (동시에 /타이머 를 여러 번 눌러도 채널당 한도를 넘지 않게 선점)
         self._creating: dict[int, int] = {}      # channel_id → 생성 진행 중인 개수
         self._views: list[discord.ui.View] = []  # 등록한 persistent view
+        self._rps_views: set[RpsView] = set()    # 진행 중인 가위바위보 (언로드 시 정리용)
 
     # ── 시작/종료 ─────────────────────────────────────────────────
 
@@ -190,6 +298,9 @@ class CountdownCog(commands.Cog):
         for view in self._views:
             view.stop()
         self._views.clear()
+        for view in list(self._rps_views):
+            view.stop()
+        self._rps_views.clear()
 
     # ── 내부 도우미 ───────────────────────────────────────────────
 
@@ -562,6 +673,106 @@ class CountdownCog(commands.Cog):
                 print(f"[Countdown] 재개 시 답글 수정 실패 (message_id={main_id}): {e}")
         finally:
             self._release(channel_id)
+
+    # ── /가위바위보 ───────────────────────────────────────────────
+    # 게임 상태(RpsGame)는 뷰가 들고 있고 메모리에만 존재한다. DB 는 쓰지 않는다.
+    # 선택/결과 처리는 game.lock 으로 한 줄로 세워서, 동시에 눌러도 목록이 뒤섞이거나
+    # "결과 보기"가 두 번 처리되는 일이 없게 한다.
+
+    @app_commands.command(name="가위바위보", description="가위바위보를 시작합니다. 누구나 참가할 수 있어요.")
+    @app_commands.guild_only()
+    async def rps_command(self, interaction: discord.Interaction):
+        game = RpsGame(channel_id=interaction.channel_id)
+        view = RpsView(self, game)
+        await interaction.response.send_message(
+            rps_progress_text(game),
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        self._rps_views.add(view)
+        try:
+            game.message_id = (await interaction.original_response()).id
+        except discord.HTTPException as e:
+            # message_id 는 시간 초과 시 메시지를 정리할 때만 쓰인다. 못 가져와도 게임은 정상 진행.
+            print(f"[RPS] 메시지 id 조회 실패: {e}")
+
+    async def rps_choose(self, view: RpsView, interaction: discord.Interaction, choice: str):
+        """[가위]/[바위]/[보]: 선택을 저장하고 참가자 목록을 갱신. 이미 참가한 사람은 선택이 바뀐다."""
+        game = view.game
+        async with game.lock:
+            if game.finished:
+                await interaction.response.send_message("이미 끝난 가위바위보예요.", ephemeral=True)
+                return
+
+            user_id = interaction.user.id
+            if user_id not in game.choices and len(game.choices) >= RPS_MAX_PLAYERS:
+                await interaction.response.send_message(
+                    f"참가자는 최대 {RPS_MAX_PLAYERS}명까지예요.", ephemeral=True
+                )
+                return
+
+            game.choices[user_id] = choice
+            await interaction.response.edit_message(
+                content=rps_progress_text(game),
+                allowed_mentions=discord.AllowedMentions.none(),   # 목록 갱신으로 알림이 가지 않게
+            )
+
+    async def rps_result(self, view: RpsView, interaction: discord.Interaction):
+        """[결과 보기]: 컨트롤 메시지를 지우고 결과를 보낸다."""
+        game = view.game
+        async with game.lock:
+            if game.finished:
+                await interaction.response.send_message("이미 끝난 가위바위보예요.", ephemeral=True)
+                return
+            if len(game.choices) < 2:
+                await interaction.response.send_message(
+                    "참가자가 2명 이상 있어야 결과를 볼 수 있어요.", ephemeral=True
+                )
+                return
+
+            await interaction.response.defer()   # 3초 안에 먼저 확인 응답
+
+            allowed = (
+                discord.AllowedMentions(users=True, roles=False, everyone=False)
+                if RPS_RESULT_PING
+                else discord.AllowedMentions.none()
+            )
+            try:
+                await interaction.followup.send(rps_result_text(dict(game.choices)), allowed_mentions=allowed)
+            except discord.HTTPException as e:
+                # 결과를 못 보냈으면 게임을 끝내지 않는다 (다시 눌러볼 수 있게)
+                print(f"[RPS] 결과 전송 실패: {e}")
+                await interaction.followup.send("결과를 보내지 못했어요. 다시 눌러 주세요.", ephemeral=True)
+                return
+
+            game.finished = True
+            view.stop()
+            self._rps_views.discard(view)
+
+            # 기존 컨트롤 메시지 삭제. 실패하면 최소한 버튼이라도 없앤다.
+            try:
+                await interaction.delete_original_response()
+            except discord.HTTPException as e:
+                print(f"[RPS] 컨트롤 메시지 삭제 실패: {e}")
+                try:
+                    await interaction.edit_original_response(view=None)
+                except discord.HTTPException:
+                    pass
+
+    async def rps_expire(self, view: RpsView):
+        """마지막 조작 후 RPS_TIMEOUT 초가 지나면 게임을 끝내고 버튼을 없앤다."""
+        game = view.game
+        self._rps_views.discard(view)
+        async with game.lock:
+            if game.finished:
+                return
+            game.finished = True
+        if game.channel_id is None or game.message_id is None:
+            return
+        try:
+            await self._partial(game.channel_id, game.message_id).edit(content=RPS_EXPIRED_MESSAGE, view=None)
+        except discord.HTTPException as e:
+            print(f"[RPS] 시간 초과 정리 실패 (message_id={game.message_id}): {e}")
 
 
 async def setup(bot: commands.Bot):
