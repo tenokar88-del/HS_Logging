@@ -52,16 +52,30 @@ RANDOM_KEYWORDS = (
 # 기억에 없는 봇 메시지에 답장하면(다른 사람이 받은 답변, 10분 지난 답변 등) 그 원본을 질문과 함께 보낸다.
 REPLY_CONTEXT_CHARS = 500  # 원본을 보낼 최대 글자 수 (넘으면 자름, 0이면 원본을 보내지 않음)
 
-# 지식 테이블 chatbot_knowledge (id, keywords text[], content, enabled, required_level)
-# 질문(직전 질문 포함)에 keywords 중 하나라도 들어 있고 열람 레벨이 충분할 때만 content를 system에 붙인다.
+# API 대기 시간: 응답이 멈췄을 때 사용자가 오래 묶이지 않게 한다.
+API_TIMEOUT_SECONDS = 60      # API 호출 1번의 최대 대기 시간 (SDK 기본값은 600초)
+ANSWER_TIMEOUT_SECONDS = 180  # 질문 1건(재시도, 도구 호출 포함)의 전체 제한 시간
+
+HISTORY_PRUNE_KEYS = 200  # 대화 기억의 (채널, 사용자) 키가 이만큼 넘으면 이미 잊힌 키를 정리한다.
+
+# 지식 테이블 chatbot_knowledge (id, keywords, keywords_must, keywords_exclude, content, enabled, required_level)
+# 먼저 지금 질문만 보고, 안 맞으면 직전 질문(과 답장한 원본)까지 함께 봐서, 아래 조건을 모두 만족하고
+# 열람 레벨이 충분할 때만 content를 system에 붙인다.
+#   keywords         : 하나라도 들어 있어야 한다. (비어 있으면 이 조건은 건너뜀)
+#   keywords_must    : 전부 들어 있어야 한다.
+#   keywords_exclude : 하나라도 들어 있으면 안 된다. (전부 없어야 한다)
+# keywords와 keywords_must가 둘 다 비어 있는 항목은 쓸 수 없어서 제외한다.
 KNOWLEDGE_MAX_ITEMS = 3           # 질문 1건당 붙이는 항목 수
 KNOWLEDGE_MAX_CHARS = 500         # 항목 1개의 최대 글자 수 (넘으면 잘라서 읽는다)
 KNOWLEDGE_TOTAL_CHARS = 1200      # 질문 1건에 붙이는 항목들의 글자 수 합계 상한
 KNOWLEDGE_REFRESH_MINUTES = 10    # 공용 캐시를 DB에서 다시 읽는 간격 (/지식갱신 으로 즉시 갱신)
-KNOWLEDGE_MIN_KEYWORD_LENGTH = 2  # 이보다 짧은 키워드는 오탐이 많아 무시한다.
+KNOWLEDGE_MIN_KEYWORD_LENGTH = 2  # keywords가 이보다 짧으면 오탐이 많아 무시한다. (must/exclude에는 적용하지 않는다)
+KNOWLEDGE_RETRY_SECONDS = 60      # 지식을 한 번도 읽지 못한 상태면, 질문 처리 중에 이 간격으로 다시 시도한다.
 
 # 지식 열람 레벨: 역할 ID → 레벨. 역할이 여러 개면 가장 높은 레벨, 해당 역할이 없으면 0.
 # required_level 이 0이면 누구나, 숫자가 클수록 높은 레벨만 볼 수 있다.
+# 주의: 레벨 제한은 "낮은 레벨의 질문에는 그 지식을 붙이지 않는다"까지만 보장한다.
+#       제한 지식으로 만든 답변은 그 채널의 모든 사람이 읽을 수 있으니, 제한 정보는 권한 있는 사람만 보는 채널에서 묻게 한다.
 ROLE_LEVELS = {
     1507981641656565851: 1,  # Player
     1507980081581002802: 2,  # GM
@@ -152,7 +166,7 @@ def split_message(text: str, limit: int = 2000) -> list[str]:
 class ChatbotCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.client = AsyncAnthropic()
+        self.client = AsyncAnthropic(timeout=API_TIMEOUT_SECONDS)
         self.guild_id = int(os.getenv("SOURCE_GUILD_ID") or 0)
         self.busy: set[int] = set()  # 답변 처리 중인 사용자
         # (채널 ID, 사용자 ID) → 최근 (시각, 질문, 답). 재시작하면 사라진다.
@@ -161,6 +175,8 @@ class ChatbotCog(commands.Cog):
         self._init_lock = asyncio.Lock()
         # 공용 지식 캐시: [{"id", "keywords", "content", "level"}]. 재시작하면 DB에서 다시 읽는다.
         self.knowledge: list[dict] = []
+        self.knowledge_loaded = False   # 한 번이라도 DB에서 읽는 데 성공했는지
+        self._knowledge_retry_at = 0.0  # 읽지 못한 상태에서 다음에 다시 시도할 수 있는 시각 (monotonic)
 
         # configuration 테이블의 chatbot_budget 값
         self.budget_i1: int = 0
@@ -181,6 +197,11 @@ class ChatbotCog(commands.Cog):
         except Exception:
             print("⚠️ 챗봇 DB 초기화 실패 (다음 호출 때 다시 시도)")
             traceback.print_exc()
+        if not self.guild_id:
+            print("⚠️ 챗봇: SOURCE_GUILD_ID가 설정되지 않아 어떤 메시지에도 응답하지 않습니다.")
+        intents = getattr(self.bot, "intents", None)
+        if intents is not None and not intents.message_content:
+            print("⚠️ 챗봇: message_content 인텐트가 꺼져 있어요. '답장 시 핑'을 끈 답장은 내용을 읽지 못해 무시됩니다.")
         self.daily_reset.start()
         self.knowledge_refresh.start()  # 시작하자마자 한 번 읽고, 이후 주기적으로 갱신
 
@@ -382,6 +403,15 @@ class ChatbotCog(commands.Cog):
         """message_ids: 이 답을 보낸 디스코드 메시지 ID들 (그 메시지에 답장했는지 알아보는 데 쓴다)."""
         turns = self.history.setdefault(key, deque(maxlen=HISTORY_TURNS))
         turns.append((clock.monotonic(), question, answer, tuple(message_ids)))
+        if len(self.history) > HISTORY_PRUNE_KEYS:
+            self.prune_history()
+
+    def prune_history(self):
+        """이미 잊힌 (채널, 사용자) 키를 지운다. (오래 켜 두어도 키가 끝없이 쌓이지 않게)"""
+        now = clock.monotonic()
+        stale = [key for key, turns in self.history.items() if not turns or now - turns[-1][0] > HISTORY_SECONDS]
+        for key in stale:
+            del self.history[key]
 
     # ───────────── 지식 (chatbot_knowledge) ─────────────
 
@@ -396,22 +426,32 @@ class ChatbotCog(commands.Cog):
         """비교용: 소문자로 바꾸고 연속된 공백을 하나로 줄인다."""
         return " ".join(text.lower().split())
 
+    @classmethod
+    def clean_keywords(cls, values, min_length: int = 1) -> list[str]:
+        """DB의 키워드 목록을 비교용으로 정리한다. (NULL/빈 글자 제거, 소문자·공백 정리, min_length보다 짧은 것은 버림)"""
+        cleaned = [cls.normalize(v) for v in (values or []) if v]
+        return [v for v in cleaned if len(v) >= min_length]
+
     async def load_knowledge(self) -> tuple[int, int, int]:
         """chatbot_knowledge를 읽어 공용 캐시를 통째로 교체한다.
         (읽은 수, 제외한 수, 길이 초과로 자른 수)를 돌려준다. DB 오류가 나면 예외가 나가고 기존 캐시는 그대로 남는다."""
         rows = await db.fetchall(
-            "SELECT id, keywords, content, required_level FROM chatbot_knowledge "
-            "WHERE enabled ORDER BY id"
+            "SELECT id, keywords, keywords_must, keywords_exclude, content, required_level "
+            "FROM chatbot_knowledge WHERE enabled ORDER BY id"
         )
         items, skipped, truncated = [], 0, 0
         for row in rows:
-            keywords = [self.normalize(k) for k in (row["keywords"] or []) if k]
-            keywords = [k for k in keywords if len(k) >= KNOWLEDGE_MIN_KEYWORD_LENGTH]
+            keywords = self.clean_keywords(row["keywords"], KNOWLEDGE_MIN_KEYWORD_LENGTH)
+            # must/exclude는 짧다고 버리면 조건이 느슨해지므로 길이 제한 없이 정리만 한다.
+            must = self.clean_keywords(row["keywords_must"])
+            exclude = self.clean_keywords(row["keywords_exclude"])
+            had_keywords = any(k and k.strip() for k in (row["keywords"] or []))
             content = (row["content"] or "").strip()
-            if not keywords or not content:
+            # keywords를 적었는데 전부 너무 짧아 사라졌다면, must만 남아 조건이 넓어지지 않도록 제외한다.
+            if not content or (had_keywords and not keywords) or not (keywords or must):
                 print(
-                    f"⚠️ 챗봇 지식 id={row['id']} 제외: "
-                    f"{KNOWLEDGE_MIN_KEYWORD_LENGTH}자 이상 키워드 또는 본문이 없습니다."
+                    f"⚠️ 챗봇 지식 id={row['id']} 제외: 본문이 없거나, 쓸 수 있는 키워드가 없습니다. "
+                    f"(keywords는 {KNOWLEDGE_MIN_KEYWORD_LENGTH}자 이상이거나 keywords_must가 있어야 함)"
                 )
                 skipped += 1
                 continue
@@ -423,13 +463,30 @@ class ChatbotCog(commands.Cog):
                 {
                     "id": row["id"],
                     "keywords": keywords,
+                    "must": must,
+                    "exclude": exclude,
                     "content": content,
                     "level": row["required_level"] or 0,
                 }
             )
         self.knowledge = items  # 한 번에 교체해서, 읽는 도중의 반쯤 바뀐 목록이 보이지 않게 한다.
+        self.knowledge_loaded = True
         print(f"✅ 챗봇 지식 로드: {len(items)}개 (제외 {skipped}, 잘림 {truncated})")
         return len(items), skipped, truncated
+
+    async def ensure_knowledge(self):
+        """한 번도 읽지 못한 상태(시작할 때 DB 오류 등)면 질문 처리 중에 다시 읽어 본다. (KNOWLEDGE_RETRY_SECONDS에 한 번만)"""
+        if self.knowledge_loaded:
+            return
+        now = clock.monotonic()
+        if now < self._knowledge_retry_at:
+            return
+        self._knowledge_retry_at = now + KNOWLEDGE_RETRY_SECONDS
+        try:
+            await self.load_knowledge()
+        except Exception:
+            print("⚠️ 챗봇 지식 읽기 재시도 실패 (지식 없이 답합니다)")
+            traceback.print_exc()
 
     @tasks.loop(minutes=KNOWLEDGE_REFRESH_MINUTES)
     async def knowledge_refresh(self):
@@ -440,17 +497,39 @@ class ChatbotCog(commands.Cog):
             print("⚠️ 챗봇 지식 갱신 실패 (이전 캐시를 계속 사용합니다)")
             traceback.print_exc()
 
+    @staticmethod
+    def match_in(item: dict, texts: list[str]) -> list[str] | None:
+        """texts(정리된 글들)가 항목의 조건을 모두 만족하면 걸린 키워드 목록을, 아니면 None을 돌려준다.
+        exclude가 하나라도 있으면 탈락, must는 전부 있어야 하고, keywords는 (있다면) 하나라도 있어야 한다.
+        키워드는 texts 중 어느 한 글에라도 들어 있으면 '있는' 것으로 본다."""
+
+        def has(keyword: str) -> bool:
+            return any(keyword in text for text in texts)
+
+        if any(has(k) for k in item["exclude"]):
+            return None
+        if not all(has(k) for k in item["must"]):
+            return None
+        hit = [k for k in item["keywords"] if has(k)]
+        if item["keywords"] and not hit:
+            return None
+        return hit + item["must"]
+
     def find_knowledge(self, question: str, past_questions: list[str], level: int) -> list[dict]:
-        """질문(직전 질문 포함)에 키워드가 들어 있고 열람 레벨이 되는 항목을 최대 개수까지 고른다.
-        지금 질문에서 걸린 항목이 먼저, 그다음 긴(구체적인) 키워드, 같으면 id 순이다."""
+        """조건(keywords / must / exclude)이 맞고 열람 레벨이 되는 항목을 최대 개수까지 고른다.
+        먼저 지금 질문만 보고, 안 맞으면 직전 질문(과 답장한 원본)까지 함께 본다.
+        지금 질문만으로 맞은 항목이 먼저, 그다음 긴(구체적인) 키워드, 같으면 id 순이다."""
         texts = [self.normalize(t) for t in (*past_questions, question)]
+        now_only = texts[-1:]
         hits = []
         for item in self.knowledge:
             if item["level"] > level:
                 continue
-            matched = [k for k in item["keywords"] if any(k in t for t in texts)]
+            matched = self.match_in(item, now_only)
+            in_question = matched is not None
+            if matched is None and len(texts) > 1:
+                matched = self.match_in(item, texts)
             if matched:
-                in_question = any(k in texts[-1] for k in matched)
                 hits.append((in_question, max(len(k) for k in matched), item))
         hits.sort(key=lambda hit: (not hit[0], -hit[1], hit[2]["id"]))
 
@@ -599,6 +678,17 @@ class ChatbotCog(commands.Cog):
             ids.append(sent.id)
         return tuple(ids)
 
+    @staticmethod
+    def clean_question(message: discord.Message, text: str) -> str:
+        """멘션과 커스텀 이모지의 원문(<@123>, <:이름:123>)을 읽을 수 있는 글자로 바꾼다."""
+        for user in message.mentions:
+            text = text.replace(f"<@{user.id}>", f"@{user.display_name}").replace(f"<@!{user.id}>", f"@{user.display_name}")
+        for role in message.role_mentions:
+            text = text.replace(f"<@&{role.id}>", f"@{role.name}")
+        for channel in message.channel_mentions:
+            text = text.replace(f"<#{channel.id}>", f"#{channel.name}")
+        return re.sub(r"<a?:(\w+):\d+>", r":\1:", text)
+
     async def replied_bot_message(self, message: discord.Message) -> discord.Message | None:
         """이 봇이 보낸 메시지에 대한 답장이면 그 원본 메시지를, 아니면 None을 돌려준다.
         (스레드 생성 같은 시스템 메시지는 답장이 아니므로 제외)"""
@@ -634,6 +724,7 @@ class ChatbotCog(commands.Cog):
         else:
             return
 
+        question = self.clean_question(message, question)  # 글자 수도 정리한 뒤의 길이로 센다.
         if len(question) > MAX_QUESTION_LENGTH:
             await self.reply(
                 message,
@@ -689,7 +780,8 @@ class ChatbotCog(commands.Cog):
             if len(quoted) > REPLY_CONTEXT_CHARS:
                 quoted = quoted[:REPLY_CONTEXT_CHARS] + "…"
 
-        # 질문(직전 질문, 답장한 원본 포함)에 맞는 지식만 캐시 지점 뒤에 붙인다. 메모리 캐시만 보므로 DB 호출은 없다.
+        # 질문(직전 질문, 답장한 원본 포함)에 맞는 지식만 캐시 지점 뒤에 붙인다. 평소에는 메모리 캐시만 보므로 DB 호출이 없다.
+        await self.ensure_knowledge()
         past_texts = [q for q, _ in turns] + ([quoted] if quoted else [])
         knowledge = self.find_knowledge(question, past_texts, self.level_for(message.author))
         if knowledge:
@@ -697,7 +789,12 @@ class ChatbotCog(commands.Cog):
         usage = {"input": 0, "output": 0, "searches": 0}
         try:
             async with message.channel.typing():
-                answer = await self.ask_claude(question, system, usage, turns, quoted)
+                answer = await asyncio.wait_for(
+                    self.ask_claude(question, system, usage, turns, quoted), timeout=ANSWER_TIMEOUT_SECONDS
+                )
+        except asyncio.TimeoutError:
+            print(f"⚠️ 챗봇: user={message.author.id} 답변이 {ANSWER_TIMEOUT_SECONDS}초 안에 끝나지 않아 중단했습니다.")
+            answer = None  # 아래 finally에서 그때까지의 사용량은 기록한다.
         finally:
             used = usage["input"] + usage["output"]
             if used:
@@ -708,6 +805,9 @@ class ChatbotCog(commands.Cog):
                 )
                 await self.record_usage(message.author.id, used)
 
+        if answer is None:
+            await self.reply(message, "답변이 너무 오래 걸려서 중단했어요. 잠시 후 다시 시도해 주세요.")
+            return
         sent_ids = await self.reply(message, answer)
         if HISTORY_TURNS > 0 and usage.get("answer_text"):
             self.remember(key, question, usage["answer_text"], sent_ids)
@@ -818,6 +918,14 @@ class ChatbotCog(commands.Cog):
         await interaction.followup.send(text, ephemeral=True)
 
     # ───────────── 관리자 명령어 ─────────────
+
+    async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
+        # 관리자 권한이 없는 사람이 관리자 명령어를 실행했을 때, "응답하지 않음" 대신 안내한다. (다른 오류는 기본 처리)
+        if isinstance(error, app_commands.MissingPermissions):
+            if interaction.response.is_done():
+                await interaction.followup.send("권한이 없습니다.", ephemeral=True)
+            else:
+                await interaction.response.send_message("권한이 없습니다.", ephemeral=True)
 
     async def set_blocked(self, interaction: discord.Interaction, member: discord.Member, blocked: bool):
         await interaction.response.defer(ephemeral=True)
