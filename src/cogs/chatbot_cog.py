@@ -65,6 +65,8 @@ HISTORY_PRUNE_KEYS = 200  # 대화 기억의 (채널, 사용자) 키가 이만�
 #   keywords_must    : 전부 들어 있어야 한다.
 #   keywords_exclude : 하나라도 들어 있으면 안 된다. (전부 없어야 한다)
 # keywords와 keywords_must가 둘 다 비어 있는 항목은 쓸 수 없어서 제외한다.
+# 띄어쓰기: 키워드에 띄어쓰기가 있으면(예: "길드 가입") 질문의 띄어쓰기와 상관없이 잡힌다. ("길드가입"도 걸림)
+#   띄어쓰기가 없는 키워드(예: "가입")는 단어 경계를 넘는 오탐을 막으려고 그대로 찾는다.
 # use_bot_tool (기본 false): true인 항목이 선택되면, 그 본문에 도구 키워드(예: 랜덤)가 있을 때도 도구를 붙인다.
 #   false인 항목의 본문은 도구 판단에 쓰지 않는다. 도구 종류가 늘어도 이 플래그 하나로 공통 적용된다.
 KNOWLEDGE_MAX_ITEMS = 3           # 질문 1건당 붙이는 항목 수
@@ -503,13 +505,18 @@ class ChatbotCog(commands.Cog):
             traceback.print_exc()
 
     @staticmethod
-    def match_in(item: dict, texts: list[str]) -> list[str] | None:
-        """texts(정리된 글들)가 항목의 조건을 모두 만족하면 걸린 키워드 목록을, 아니면 None을 돌려준다.
+    def match_in(item: dict, texts: list[tuple[str, str]]) -> list[str] | None:
+        """texts(각각 (정리된 글, 공백을 모두 뺀 글))가 항목의 조건을 모두 만족하면 걸린 키워드 목록을, 아니면 None을 돌려준다.
         exclude가 하나라도 있으면 탈락, must는 전부 있어야 하고, keywords는 (있다면) 하나라도 있어야 한다.
-        키워드는 texts 중 어느 한 글에라도 들어 있으면 '있는' 것으로 본다."""
+        키워드는 texts 중 어느 한 글에라도 들어 있으면 '있는' 것으로 본다.
+        띄어쓰기가 있는 키워드(예: '길드 가입')는 공백을 모두 뺀 글에서 찾아서 '길드가입'도 잡고,
+        띄어쓰기가 없는 키워드(예: '가입')는 단어 경계를 넘는 오탐을 막기 위해 정리된 글에서 그대로 찾는다."""
 
         def has(keyword: str) -> bool:
-            return any(keyword in text for text in texts)
+            if " " in keyword:
+                compact = keyword.replace(" ", "")
+                return any(compact in squeezed for _, squeezed in texts)
+            return any(keyword in text for text, _ in texts)
 
         if any(has(k) for k in item["exclude"]):
             return None
@@ -524,7 +531,8 @@ class ChatbotCog(commands.Cog):
         """조건(keywords / must / exclude)이 맞고 열람 레벨이 되는 항목을 최대 개수까지 고른다.
         먼저 지금 질문만 보고, 안 맞으면 직전 질문(과 답장한 원본)까지 함께 본다.
         지금 질문만으로 맞은 항목이 먼저, 그다음 긴(구체적인) 키워드, 같으면 id 순이다."""
-        texts = [self.normalize(t) for t in (*past_questions, question)]
+        normalized = [self.normalize(t) for t in (*past_questions, question)]
+        texts = [(t, t.replace(" ", "")) for t in normalized]  # (정리된 글, 공백을 모두 뺀 글)
         now_only = texts[-1:]
         hits = []
         for item in self.knowledge:
