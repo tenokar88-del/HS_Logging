@@ -43,7 +43,8 @@ HISTORY_TURNS = 3           # 기억할 이전 문답 수 (0이면 기억 안 �
 HISTORY_SECONDS = 600       # 이 시간(초)이 지난 대화는 잊는다
 SEND_NICKNAME = True        # True면 지금 대화 중인 사람의 닉네임을 Claude에게 알려준다
 NICKNAME_MAX_CHARS = 32     # 닉네임을 보낼 최대 글자 수 (디스코드 닉네임 최대 길이)
-ATTITUDE_MAX_CHARS = 80     # /말투설정에서 입력받는 말투 설명의 최대 글자 수
+ATTITUDE_MAX_CHARS = 80     # 말투 설명의 최대 글자 수 (정리한 뒤 기준). 넘기면 저장하지 않고 안내한다.
+ATTITUDE_INPUT_CHARS = 200  # 입력창이 받아 주는 글자 수. 80자를 넘겨 써 볼 수 있어야 안내가 뜬다. (이보다 길면 디스코드가 잘라서 받음)
 ATTITUDE_PREFILL_SECONDS = 2.0  # /말투설정에서 현재 값을 읽어 채워 넣을 때 기다리는 시간 (모달은 3초 안에 띄워야 함)
 BUDGET_ADMIN_ID = 601348287953633312  # 사용량 관리자 (/사용량추가, /전체사용량리셋)
 LOG_CHANNEL_ID = 1508655103224053790  # 분기별 사용량 CSV를 올릴 채널
@@ -184,10 +185,10 @@ class AttitudeModal(discord.ui.Modal):
         self.attitude = discord.ui.TextInput(
             label="채팅 봇의 말투를 설정해 주세요",
             style=discord.TextStyle.short,
-            placeholder="예: 친근한 반말로 짧게 / 비워 두면 기본값",
+            placeholder=f"예: 친근한 반말로 짧게 ({ATTITUDE_MAX_CHARS}자 이내) / 비워 두면 기본값",
             default=(current or "")[:ATTITUDE_MAX_CHARS] or None,
             required=False,
-            max_length=ATTITUDE_MAX_CHARS,
+            max_length=ATTITUDE_INPUT_CHARS,
         )
         self.add_item(self.attitude)
 
@@ -616,11 +617,13 @@ class ChatbotCog(commands.Cog):
         return " ".join((name or "").split())[:NICKNAME_MAX_CHARS]
 
     @staticmethod
-    def clean_attitude(text) -> str:
-        """말투 설명을 한 줄로 정리한다. (줄바꿈·연속 공백 정리, <>와 ` 제거, 최대 글자 수로 자름)
-        <말투> 태그를 닫고 빠져나가는 글을 막으려고 <, >를 없앤다."""
+    def clean_attitude(text, truncate: bool = True) -> str:
+        """말투 설명을 한 줄로 정리한다. (줄바꿈·연속 공백 정리, <>와 ` 제거, truncate면 최대 글자 수로 자름)
+        <말투> 태그를 닫고 빠져나가는 글을 막으려고 <, >를 없앤다.
+        저장 전 검사에서는 truncate=False로 정리만 하고 길이를 따로 확인한다."""
         text = (text or "").replace("<", " ").replace(">", " ").replace("`", " ")
-        return " ".join(text.split())[:ATTITUDE_MAX_CHARS]
+        text = " ".join(text.split())
+        return text[:ATTITUDE_MAX_CHARS] if truncate else text
 
     @staticmethod
     def tone_block(tone: str) -> dict:
@@ -995,8 +998,18 @@ class ChatbotCog(commands.Cog):
         await interaction.response.send_modal(AttitudeModal(self, current))
 
     async def submit_attitude(self, interaction: discord.Interaction, raw: str):
-        """모달 제출을 저장한다. 비어 있으면 NULL(기본값)로 만든다."""
-        attitude = self.clean_attitude(raw) or None
+        """모달 제출을 저장한다. 비어 있으면 NULL(기본값)로 만든다. 정리한 글이 80자를 넘으면 저장하지 않고 안내한다."""
+        cleaned = self.clean_attitude(raw, truncate=False)
+        if len(cleaned) > ATTITUDE_MAX_CHARS:
+            shown = cleaned if len(cleaned) <= ATTITUDE_INPUT_CHARS else cleaned[:ATTITUDE_INPUT_CHARS] + "…"
+            await interaction.response.send_message(
+                f"⚠️ 말투는 {ATTITUDE_MAX_CHARS}자 이내로 적어 주세요. (현재 {len(cleaned)}자) 저장하지 않았어요.\n"
+                f"`/말투설정`을 다시 입력해 줄여서 적어 주세요. 방금 쓴 글:\n`{shown}`",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        attitude = cleaned or None
         await interaction.response.defer(ephemeral=True)
         try:
             await self.ensure_ready()
